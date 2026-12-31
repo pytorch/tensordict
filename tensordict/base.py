@@ -3512,9 +3512,10 @@ def _set_at_each_key(td: TensorDictBase, value: Any, index: IndexType) -> None:
     casts the value to its dtype, and a nested tensordict writes it into each
     of its entries. A list of numbers or a number leaves the non-tensor
     entries unchanged (#2522), and a tensor those with a string in any row,
-    where any other value is written into them too. The choice depends on
-    types, never on tensor data. Compiled code writes a tensor over strings
-    too: to look at them, it would compile again for each new one.
+    where any other value is written into them too. The choice depends on the
+    types of the values that the entries hold, never on tensor data. Compiled
+    code can write a tensor over strings: to look at them, it would compile
+    again for each new one.
 
     Containers whose ``_set_at_str_takes_index_read`` is ``False`` write each
     entry with ``set_at_``.
@@ -3533,10 +3534,13 @@ def _set_at_each_key(td: TensorDictBase, value: Any, index: IndexType) -> None:
             )
     if not type(td)._set_at_str_takes_index_read:
         for key in td.keys():
-            if may_skip:
-                entry = td._get_str(key, NO_DEFAULT)
-                if _is_non_tensor(type(entry)) and (is_number or _holds_string(entry)):
-                    continue
+            # not entry_class(): that of a view is the view's class
+            if (
+                may_skip
+                and _is_non_tensor(type(td._get_str(key, NO_DEFAULT)))
+                and (is_number or _entry_holds_string(td, key))
+            ):
+                continue
             td.set_at_(key, value, index)
         return
     if not isinstance(index, (int, slice, Tensor)):
@@ -3561,7 +3565,7 @@ def _set_at_each_key(td: TensorDictBase, value: Any, index: IndexType) -> None:
         if (
             may_skip
             and _is_non_tensor(td.entry_class(key))
-            and (is_number or _holds_string(td._get_str(key, NO_DEFAULT)))
+            and (is_number or _entry_holds_string(td, key))
         ):
             continue
         td._set_at_str(
@@ -3666,6 +3670,17 @@ def _filter_empty(td: TensorDictBase) -> bool:
         else:
             kept = True
     return not kept and td.is_empty()
+
+
+def _entry_holds_string(td: Any, key: str) -> bool:
+    """Whether a row of the non-tensor entry ``key`` of ``td`` holds a ``str`` or ``bytes``."""
+    td = _unwrap_params(td)
+    # not the stack of the members' entries: a locked lazy stack caches it, and
+    # the write into the members that follows would not clear it
+    members = td._members_as_lists()
+    if members is None:
+        return _holds_string(td._get_str(key, NO_DEFAULT))
+    return any(_entry_holds_string(member, key) for member in members)
 
 
 def _holds_string(entry: Any) -> bool:
@@ -5976,9 +5991,10 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         ``td[mask] = 0``, goes into every tensor entry, and leaves the
         non-tensor entries unchanged (since TensorDict 0.17). A tensor goes
         into the non-tensor entries too, except those that hold a string (a
-        ``str`` or ``bytes``) in any row, which stay unchanged as a whole.
-        Compiled code writes a tensor over the strings too. To write a value
-        into one non-tensor entry, use :meth:`set_at_`.
+        ``str`` or ``bytes``) in any row, which stay unchanged as a whole. A
+        row with a list or a dict of strings does not count. Compiled code can
+        write a tensor over the strings. To write a value into one non-tensor
+        entry, use :meth:`set_at_`.
 
         On a dense :class:`~tensordict.TensorDict`, when ``td[index] = src``
         brings a new non-tensor key, a :class:`~tensordict.NonTensorData`

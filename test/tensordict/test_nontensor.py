@@ -1511,9 +1511,55 @@ class TestNonTensorData:
                 assert not result.get("done").any()
                 assert result.to_tensordict().get("text").tolist() == strings
 
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize("rows", [[1, 2, 3], [None, 2, None], ["a", 2, 3]])
+    def test_setitem_tensor_locked_lazy_stack_reads_new_rows(self, rows, nested):
+        # the look for strings must not fill the cache of a locked lazy stack
+        # with the rows from before the write
+        def make():
+            td = lazy_stack(
+                [TensorDict(s=NonTensorData(row), x=torch.ones(())) for row in rows]
+            )
+            if nested:
+                td = TensorDict(n=td, batch_size=[3])
+            return td
+
+        td = make().lock_()
+        td[0] = torch.tensor(0)
+        stack = td["n"] if nested else td
+        expected = rows if "a" in rows else [torch.tensor(0), *rows[1:]]
+        assert dict(stack.items())["s"].tolist() == expected
+        assert stack.to_tensordict().get("s").tolist() == expected
+        assert stack.get("s").tolist() == expected
+        assert stack["x"].tolist() == [0.0, 1.0, 1.0]
+
+    @pytest.mark.parametrize("kind", ["memmap", "views"])
+    def test_setitem_number_lazy_stack_members_keep_strings(self, kind, tmp_path):
+        # members that are each memory-mapped, or views of one tensordict
+        source = TensorDict(
+            x=torch.ones(3), s=NonTensorStack("a", "b", "c"), batch_size=[3]
+        )
+        members = list(source.unbind(0))
+        if kind == "memmap":
+            members = [
+                TensorDict(x=torch.ones(()), s=text).memmap_(tmp_path / text)
+                for text in "abc"
+            ]
+        for value in (0, torch.tensor(0)):
+            td = lazy_stack(members)
+            td[torch.tensor([True, False, True])] = value
+            assert td["x"].tolist() == [0.0, 1.0, 0.0]
+            assert td.get("s").tolist() == ["a", "b", "c"]
+        if kind == "memmap":
+            assert [TensorDict.load_memmap(tmp_path / text)["s"] for text in "abc"] == [
+                "a",
+                "b",
+                "c",
+            ]
+
     @pytest.mark.parametrize("kind", ["dense", "memmap", "sub", "lazy", "lazy_memmap"])
     @pytest.mark.parametrize("value", [0, [0]], ids=["int", "list"])
-    def test_setitem_number_keeps_nested_non_tensor(self, value, kind):
+    def test_setitem_number_keeps_nested_non_tensor(self, value, kind, tmp_path):
         # #4368: a number or a list of numbers is written into the tensors
         # only, at any depth, also where the rows hold numbers
         td = TensorDict(
@@ -1526,12 +1572,16 @@ class TestNonTensorData:
         if kind.startswith("lazy"):
             td = lazy_stack(list(td.unbind(0)))
         if kind.endswith("memmap"):
-            td.memmap_()
+            td.memmap_(tmp_path)
         view = td._get_sub_tensordict(slice(0, 3)) if kind == "sub" else td
         view[torch.tensor([True, False, True])] = value
-        assert td["n", "x"].tolist() == td["m", "y"].tolist() == [0.0, 1.0, 0.0]
-        assert td.get(("n", "s")).tolist() == ["a", "b", "c"]
-        assert td.get(("m", "i")).tolist() == [1, 2, 3]
+        results = [td]
+        if kind.endswith("memmap"):
+            results.append(type(td).load_memmap(tmp_path))
+        for td in results:
+            assert td["n", "x"].tolist() == td["m", "y"].tolist() == [0.0, 1.0, 0.0]
+            assert td.get(("n", "s")).tolist() == ["a", "b", "c"]
+            assert td.get(("m", "i")).tolist() == [1, 2, 3]
 
     @pytest.mark.parametrize("kind", ["dense", "sub", "lazy"])
     @pytest.mark.parametrize(
