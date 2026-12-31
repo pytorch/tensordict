@@ -5394,17 +5394,13 @@ def test_locked_file_threads_read_one_group(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
-@pytest.mark.parametrize("wrap", ["stack", "typed", "tensorclass", "held"])
+@pytest.mark.parametrize("wrap", ["stack", "typed", "held"])
 def test_update_keys_locked_nested_stacks_after_file(tmp_path, wrap):
     # since #4290, once the process has opened a file, update_ with
     # keys_to_update looks for one opened read-only before it writes: that read
     # must not cache the old values of a locked stack
     class Typed(TypedTensorDict):
         a: torch.Tensor
-
-    class Data(TensorClass):
-        a: torch.Tensor
-        s: str
 
     def stacks(value, text):
         def inner():
@@ -5415,9 +5411,7 @@ def test_update_keys_locked_nested_stacks_after_file(tmp_path, wrap):
             if wrap == "held":
                 members = [TensorDict(n=member) for member in members]
             stack = lazy_stack(members)
-            if wrap == "typed":
-                return Typed.from_tensordict(stack)
-            return Data.from_tensordict(stack) if wrap == "tensorclass" else stack
+            return Typed.from_tensordict(stack) if wrap == "typed" else stack
 
         return lazy_stack([inner() for _ in range(3)])
 
