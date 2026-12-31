@@ -2081,6 +2081,158 @@ class TestNonTensorData:
             [0, 0],
         ]
 
+    @pytest.mark.parametrize(
+        "holder", ["memmap", "memmap_", "shared", "sub", "nested", "tensorclass"]
+    )
+    @pytest.mark.parametrize("batch_size", [[3], [3, 2]])
+    @pytest.mark.parametrize(
+        "index",
+        [0, -1, slice(0, 2), torch.tensor([2, 0]), torch.tensor([True, False, True])],
+        ids=["int", "last", "slice", "tensor", "mask"],
+    )
+    def test_set_at_plain_value_into_rows(self, index, batch_size, holder, tmpdir):
+        # since #4271, set_at_ gave a plain value the batch size of the whole
+        # tensordict, which then did not fit the index, in shared and
+        # memory-mapped tensordicts and in views
+        n = math.prod(batch_size)
+        rows = np.array([f"p{i}" for i in range(n)], dtype=object).reshape(batch_size)
+        entry = NonTensorStack.from_list(rows.tolist())
+        td = TensorDict(s=entry, x=torch.zeros(batch_size), batch_size=batch_size)
+        key = "s"
+        if holder == "nested":
+            td, key = TensorDict(n=td, batch_size=batch_size), ("n", "s")
+        elif holder == "tensorclass":
+            td, key = _Data(data=entry, batch_size=batch_size), "data"
+        if holder == "sub":
+            source = torch.stack([td, td])
+            td = source._get_sub_tensordict(1)
+        elif holder == "shared":
+            td.share_memory_()
+        elif holder == "memmap":
+            td = td.memmap(tmpdir)
+        else:
+            td.memmap_(tmpdir)
+        for value in ("new", "a longer string"):
+            rows[index.numpy() if isinstance(index, torch.Tensor) else index] = value
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                assert td.set_at_(key, value, index) is td
+            assert td.get(key).tolist() == rows.tolist()
+        if holder == "sub":
+            assert source.get(key).tolist() == [entry.tolist(), rows.tolist()]
+        elif holder != "shared":
+            loaded = type(td).load_memmap(tmpdir)
+            assert loaded.get(key).tolist() == rows.tolist()
+
+    @pytest.mark.parametrize("value", [None, b"b", ("x", "y"), {1}], ids=type)
+    @pytest.mark.parametrize("holder", ["memmap", "sub"])
+    def test_set_at_plain_object_into_rows(self, value, holder):
+        # since #4271, as test_set_at_plain_value_into_rows
+        td = TensorDict(s=NonTensorStack("a", "b", "c"), batch_size=[3])
+        if holder == "sub":
+            td = torch.stack([td, td])._get_sub_tensordict(0)
+        else:
+            td.memmap_()
+        td.set_at_("s", value, slice(0, 2))
+        first, second, last = td.get("s").tolist()
+        assert np.array_equal(first, value) and np.array_equal(second, value)
+        assert last == "c"
+
+    @pytest.mark.parametrize("index", [0, slice(0, 2), ()], ids=["int", "slice", "all"])
+    @pytest.mark.parametrize("holder", ["memmap", "sub"])
+    def test_set_at_plain_value_into_batched_members(self, index, holder):
+        # since #4271: the members of the stack are NonTensorData with a batch
+        # size, which take one value and no stack of values
+        stack = NonTensorStack(*[NonTensorData(c, batch_size=[2]) for c in "abc"])
+        td = TensorDict(s=stack, batch_size=[3, 2])
+        if holder == "sub":
+            td = torch.stack([td, td])._get_sub_tensordict(0)
+        else:
+            td.memmap_()
+        td.set_at_("s", "z", index)
+        expected = np.array([["a"] * 2, ["b"] * 2, ["c"] * 2], dtype=object)
+        expected[index] = "z"
+        assert td.get("s").tolist() == expected.tolist()
+
+    @pytest.mark.parametrize("holder", ["memmap", "sub"])
+    @pytest.mark.parametrize("in_dict", [False, True])
+    def test_set_at_non_tensor_data_that_does_not_fit_raises(self, holder, in_dict):
+        # #4271: only a plain value gets the batch size of the index
+        td = TensorDict(s=NonTensorStack("a", "b", "c"), batch_size=[3])
+        td = TensorDict(n=td, batch_size=[3])
+        if holder == "sub":
+            td = torch.stack([td, td])._get_sub_tensordict(0)
+        else:
+            td.memmap_()
+        value = NonTensorData("new", batch_size=[3])
+        with pytest.raises(RuntimeError, match="differs from the source batch size"):
+            if in_dict:
+                td.set_at_("n", {"s": value}, 0)
+            else:
+                td.set_at_(("n", "s"), value, 0)
+        assert td.get(("n", "s")).tolist() == ["a", "b", "c"]
+
+    @pytest.mark.parametrize("holder", ["dense", "memmap", "shared", "sub"])
+    def test_set_at_dict_that_fits_the_index(self, holder):
+        # #4271: only a plain value gets the batch size of the index. A dict
+        # keeps that of the tensordict, which fits entries with more batch dims
+        k = lazy_stack(
+            [
+                lazy_stack([TensorDict(y=torch.zeros(())) for _ in range(3)])
+                for _ in range(3)
+            ]
+        )
+        s = torch.stack([NonTensorData(c, batch_size=[3]) for c in "abc"])
+        td = TensorDict(n=TensorDict(k=k, s=s, batch_size=[3]), batch_size=[3])
+        if holder == "sub":
+            td = torch.stack([td, td])._get_sub_tensordict(0)
+        elif holder == "memmap":
+            td.memmap_()
+        elif holder == "shared":
+            td.share_memory_()
+        td.set_at_("n", {"k": {"y": torch.ones(3)}}, 0)
+        assert td["n", "k", "y"].tolist() == [[1.0] * 3, [0.0] * 3, [0.0] * 3]
+        td.set_at_("n", {"s": "new"}, 0)
+        assert td.get(("n", "s")).tolist() == [["new"] * 3, ["b"] * 3, ["c"] * 3]
+
+    def test_set_at_dict_with_new_keys(self):
+        # as test_set_at_dict_that_fits_the_index: a new entry keeps its batch
+        # size and its dim names
+        n = TensorDict(x=torch.zeros(3, 2), batch_size=[3])
+        td = TensorDict(n=n, batch_size=[3], names=["time"])
+        td.set_at_("n", {"k": {"y": torch.ones(3)}, "name": "nk"}, 0)
+        assert td["n", "k"].batch_size == (3, 3)
+        assert td["n", "k"].names == ["time", None]
+        assert td["n", "k", "y"][0].tolist() == [1.0] * 3
+        assert td["n"].get("name").tolist() == [["nk"] * 3] * 3
+
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize("memmap", [False, True])
+    def test_set_at_plain_value_into_ragged_rows(self, memmap, nested):
+        # since #4271: a ragged stack gave the value a batch size that did not
+        # fit the rows of its members
+        stack = lazy_stack(
+            [
+                TensorDict(s=NonTensorStack(*"abc"[:n]), batch_size=[n])
+                for n in (1, 2, 3)
+            ]
+        )
+        td, key = (TensorDict(n=stack, batch_size=[3]), ("n", "s"))
+        if not nested:
+            td, key = stack, "s"
+        if memmap:
+            td.memmap_()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            td.set_at_(key, "new", 1)
+            assert td.get(key).tolist() == [["a"], ["new"] * 2, ["a", "b", "c"]]
+            td.set_at_(key, "y", torch.tensor([True, False, True]))
+            assert td.get(key).tolist() == [["y"], ["new"] * 2, ["y"] * 3]
+        if nested and not memmap:
+            view = td._get_sub_tensordict(slice(None))
+            view.set_at_(key, "z", ...)
+            assert td.get(key).tolist() == [["z"], ["z"] * 2, ["z"] * 3]
+
     @pytest.mark.parametrize("cls", [NonTensorData, MetaData])
     def test_set_at_failed_keeps_data(self, cls):
         # The data is not an entry of the wrapped TensorDict, so set_at_ raises.
