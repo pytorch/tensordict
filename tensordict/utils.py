@@ -1044,6 +1044,8 @@ def _make_cache_key(args, kwargs):
     Returns ``None`` if an argument is callable: such a call is not cached.
     """
     # Fast path for the common args
+    if not args and not kwargs:
+        return ((), ())
     if not kwargs:
         for arg in args:
             cls = type(arg)
