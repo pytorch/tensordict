@@ -56,7 +56,7 @@ from tensordict.base import (
 from tensordict.memmap import MemoryMappedTensor
 from tensordict.persistent import PersistentTensorDict
 from tensordict.store import TensorDictStore
-from tensordict.tensorclass import _from_shared_nontensor
+from tensordict.tensorclass import _from_shared_nontensor, _SHARED_VALUE_TYPES
 from tensordict.utils import (
     _BufferLegacy,
     _erase_cache_first,
@@ -471,14 +471,20 @@ def _flat_keys(td):
 def _unwrap_shared_values(state_dict, metadata, td):
     # The state dict of shared data holds the multiprocessing wrappers of its
     # non-tensor values: give the entries of td that are not shared the values.
+    shared = [
+        key
+        for key, meta in metadata.items()
+        if isinstance(meta, dict)
+        and isinstance(meta.get("_non_tensor", {}).get("data"), _SHARED_VALUE_TYPES)
+    ]
+    if not shared:
+        return state_dict
     metadata = dict(metadata)
     for key, dest in td.items(True, True, is_leaf=_is_leaf_nontensor):
-        if is_non_tensor(dest) and not (dest._is_shared or dest._is_memmap):
-            key = ".".join(_unravel_key_to_tuple(key))
-            values = {
-                name: _from_shared_nontensor(value)
-                for name, value in metadata[key]["_non_tensor"].items()
-            }
+        key = ".".join(_unravel_key_to_tuple(key))
+        if key in shared and not (dest._is_shared or dest._is_memmap):
+            values = dict(metadata[key]["_non_tensor"])
+            values["data"] = _from_shared_nontensor(values["data"])
             metadata[key] = {**metadata[key], "_non_tensor": values}
     state_dict = collections.OrderedDict(state_dict)
     state_dict._metadata = metadata
@@ -1910,9 +1916,7 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
                 lambda x: torch.empty_like(x, device="meta"), propagate_lock=True
             )
             cast(TensorDictBase, empty).load_state_dict(
-                _unwrap_shared_values(state_dict, _metadata, empty),
-                strict=False,
-                from_flatten=from_flatten,
+                state_dict, strict=False, from_flatten=from_flatten
             )
             data = self._param_td._fast_apply(
                 _data_and_non_tensor, is_leaf=_is_leaf_nontensor, propagate_lock=True

@@ -11922,6 +11922,22 @@ print("done")
         dst.load_state_dict(sd)
         assert (dst.x == 1).all()
 
+    def test_load_state_dict_shared_non_tensor_typed(self):
+        # since #3985, the type check of a MetaData[T] entry refused the wrapper
+        # in the state dict of a shared tensordict
+        cls = MetaData[str]
+        dst = TensorDict(a=torch.zeros(2), s=cls("old"))
+        dst.load_state_dict(
+            TensorDict(a=torch.ones(2), s=cls("new")).share_memory_().state_dict()
+        )
+        assert (dst["a"] == 1).all()
+        with pytest.raises(TypeError, match="Expected data of type str, got int"):
+            dst.load_state_dict(
+                TensorDict(a=torch.ones(2), s=NonTensorData(1))
+                .share_memory_()
+                .state_dict()
+            )
+
     def test_state_dict_non_tensor_stack_weights_only(self):
         # #3721: the values of a NonTensorStack survive torch.load with
         # weights_only=True, and load into a NonTensorData entry

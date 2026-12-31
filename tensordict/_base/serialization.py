@@ -721,6 +721,7 @@ def _build_non_tensor_stack(
     """The ``NonTensorStack`` with ``ndim`` batch dims whose ``tolist()`` is ``values``."""
     from tensordict.tensorclass import (
         _from_shared_nontensor,
+        _SHARED_VALUE_TYPES,
         NonTensorData,
         NonTensorStack,
     )
@@ -729,7 +730,13 @@ def _build_non_tensor_stack(
         members = [_build_non_tensor_stack(item, ndim - 1, device) for item in values]
     else:
         members = [
-            NonTensorData(data=_from_shared_nontensor(item), device=device)
+            NonTensorData(
+                # a stack that was shared and then unlocked lists wrappers
+                data=_from_shared_nontensor(item)
+                if isinstance(item, _SHARED_VALUE_TYPES)
+                else item,
+                device=device,
+            )
             for item in values
         ]
     return NonTensorStack(*members)

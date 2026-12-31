@@ -8611,9 +8611,12 @@ class _MetaDataMeta(_TensorClassMeta):
             # A write of None is not checked: a tensorclass clears a field by
             # writing None through these methods. __post_init__ checks it.
             if value is not None and not isinstance(value, item):
-                raise error_type(
-                    f"Expected data of type {type_name}, got {type(value).__name__}"
-                )
+                # The state dict of shared data holds the wrapper of its value
+                value = _from_shared_nontensor(value)
+                if not isinstance(value, item):
+                    raise error_type(
+                        f"Expected data of type {type_name}, got {type(value).__name__}"
+                    )
 
         class TypedMetaData(cls):
             # Define all the classes defined by MetaData
@@ -8678,8 +8681,7 @@ class _MetaDataMeta(_TensorClassMeta):
                         data = checked = input_dict_or_td.data
                         while getattr(type(checked), "_is_non_tensor", False) is True:
                             checked = checked.data
-                        # data that was shared and then unlocked is a wrapper
-                        check(_from_shared_nontensor(checked))
+                        check(checked)
                         # A subclass may override set or __setattr__: it
                         # takes the base path.
                         if type(self) is TypedMetaData and not clone:
@@ -8701,7 +8703,7 @@ class _MetaDataMeta(_TensorClassMeta):
                                 getattr(type(checked), "_is_non_tensor", False) is True
                             ):
                                 checked = checked.data
-                            check(_from_shared_nontensor(checked))
+                            check(checked)
                 return super()._update(
                     input_dict_or_td,
                     clone=clone,
@@ -9972,6 +9974,13 @@ def _warn_if_int_wraps(val: int) -> None:
 _SHARED_SCALAR_TYPES = (
     multiprocessing.sharedctypes.Synchronized,
     multiprocessing.sharedctypes.SynchronizedString,
+)
+
+# What it stores any value in
+_SHARED_VALUE_TYPES = (
+    *_SHARED_SCALAR_TYPES,
+    multiprocessing.managers.ListProxy,
+    multiprocessing.managers.DictProxy,
 )
 
 
