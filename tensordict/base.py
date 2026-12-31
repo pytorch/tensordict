@@ -3689,15 +3689,21 @@ def _non_tensor_rows(td: Any, key: str, read: bool) -> list[Any] | None:
     rows = []
     # perf: each class is looked at once, and the entries are read from the
     # dicts, as the methods of a tensorclass are slow to call
-    entry_class = tensorclass = None
+    entry_class = wrapper = wrapped = None
     for member in members:
         cls = type(member)
         if cls is not _TENSORDICT_TYPE:
-            if cls is not tensorclass and _is_tensorclass(cls):
-                tensorclass = cls
-            member = (
-                member._tensordict if cls is tensorclass else _unwrap_params(member)
-            )
+            if cls is not wrapper:
+                wrapper = cls
+                wrapped = (
+                    "_tensordict"
+                    if _is_tensorclass(cls)
+                    else "_param_td"
+                    if issubclass(cls, torch.nn.Module)
+                    else getattr(cls, "_wrapped_attr", None)
+                )
+            if wrapped is not None:
+                member = getattr(member, wrapped)
         if type(member) is not _TENSORDICT_TYPE:
             member_rows = _non_tensor_rows(member, key, read)
             if member_rows is None:
