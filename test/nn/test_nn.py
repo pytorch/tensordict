@@ -9308,6 +9308,11 @@ class TestTensorDictParams:
         assert params.load_state_dict(sd) is params
         assert all((leaf == 1).all() for leaf in params.values(True, True))
         assert params["d"].s == "old" and params["n", "t"] == "new"
+        # and with a tensorclass as the content of the parameters
+        params, sd = TensorDictParams(params["d"]), make(2.0, "new")["d"]
+        sd = sd.to_tensordict().state_dict()
+        params.load_state_dict(sd, from_flatten=True)
+        assert (params.x == 2).all() and params.s == "old"
 
     @pytest.mark.parametrize("assign", [False, True])
     @pytest.mark.parametrize("strict", [False, True])

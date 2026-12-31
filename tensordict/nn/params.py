@@ -472,15 +472,14 @@ def _unwrap_shared_values(state_dict, metadata, td):
     # The state dict of shared data holds the multiprocessing wrappers of its
     # non-tensor values: give the entries of td that are not shared the values.
     metadata = dict(metadata)
-    for key, meta in metadata.items():
-        if isinstance(meta, dict) and "_non_tensor" in meta:
-            dest = td.get(tuple(key.split(".")))
-            if not (dest._is_shared or dest._is_memmap):
-                values = {
-                    name: _from_shared_nontensor(value)
-                    for name, value in meta["_non_tensor"].items()
-                }
-                metadata[key] = {**meta, "_non_tensor": values}
+    for key, dest in td.items(True, True, is_leaf=_is_leaf_nontensor):
+        if is_non_tensor(dest) and not (dest._is_shared or dest._is_memmap):
+            key = ".".join(_unravel_key_to_tuple(key))
+            values = {
+                name: _from_shared_nontensor(value)
+                for name, value in metadata[key]["_non_tensor"].items()
+            }
+            metadata[key] = {**metadata[key], "_non_tensor": values}
     state_dict = collections.OrderedDict(state_dict)
     state_dict._metadata = metadata
     return state_dict
