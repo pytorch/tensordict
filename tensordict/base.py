@@ -7392,7 +7392,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         """
         # Skip what holds no cache: the setattr of a TensorDictParams parent
         # (nn.Module.__setattr__) costs more than the check
-        if self._cache is not None:
+        if self._cache is not None or self._cache_views:
             self._erase_cache()
         if type(self)._lock_parents_weakrefs is TensorDictBase._lock_parents_weakrefs:
             # The property stores an empty list on its first read: leave the

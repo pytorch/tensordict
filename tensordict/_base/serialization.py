@@ -2436,6 +2436,7 @@ class _Serialization:
                 ),
                 existsok=existsok,
             )
+        nodes = []
         if not is_dynamo_compiling():
             # #3896: a TensorDictParams at any depth refuses an in-place
             # memmap before anything is written. Once the types are
@@ -2506,10 +2507,10 @@ class _Serialization:
                 concurrent.futures.wait(futures)
                 raise
             if not return_early:
-                _finish_threaded_save(save, futures)
+                _finish_threaded_save(save, futures, nodes)
                 return result
             future = TensorDictFuture(futures, result)
-            future._on_result = lambda: _complete_save(save)
+            future._on_result = lambda: _complete_save(save, nodes)
             return future
         result, save = _memmap_top_level(
             self,
@@ -2523,7 +2524,7 @@ class _Serialization:
             existsok=existsok,
             robust_key=robust_key,
         )
-        _complete_save(save)
+        _complete_save(save, nodes)
         return _td_method(result, "lock_")()
 
     def save(

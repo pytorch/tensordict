@@ -292,7 +292,7 @@ def _memmap_top_level(td, prefix, *, return_early: bool = False, **kwargs):
     return result, save
 
 
-def _finish_threaded_save(save, futures: list) -> None:
+def _finish_threaded_save(save, futures: list, nodes=()) -> None:
     """Waits for the ``futures`` of a save, raises their first error, and completes the save.
 
     It writes the meta.json of a new folder last: a save that fails or is
@@ -303,16 +303,26 @@ def _finish_threaded_save(save, futures: list) -> None:
     except BaseException:
         save.interrupt(futures)
         raise
-    _complete_save(save)
+    _complete_save(save, nodes)
 
 
-def _complete_save(save) -> None:
+def _complete_save(save, nodes=()) -> None:
     """Completes a top-level save once its files are written.
 
     Puts the keys that a threaded save filled back in the order of their
     sources, erases the lock caches of the tensordicts it built, and records
     in the top-level meta.json that ``save`` wrote its lazy stacks.
+    ``nodes`` lists the entries of a save in place, each after its parent: its
+    locked tensordicts can have cached the leaves that the save replaced (#4399).
     """
+    # Children first: a read in another thread fills a cache from those below it.
+    # Not while the leaves are replaced: a lazy stack can't be read then
+    for node in reversed(nodes):
+        cls = type(node)
+        # A tensorclass keeps its cache on its tensordict, and a lazy stack lists
+        # the lock parents of its members, which erase theirs
+        if hasattr(cls, "_erase_cache_and_parents"):
+            node._erase_cache() if cls._lazy else node._erase_cache_and_parents()
     if save is None:
         return
     for dest, keys in save.key_orders:
