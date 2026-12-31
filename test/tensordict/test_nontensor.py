@@ -5244,6 +5244,135 @@ class TestNonTensorData:
         td.update_({"s": "new"})
         assert td["s"] == "new"
 
+    @pytest.mark.parametrize("legacy", [False, True])
+    @pytest.mark.parametrize("share_dest", [False, True])
+    @pytest.mark.parametrize("source_kind", ["memmap", "memmap_shared", "shared"])
+    @pytest.mark.parametrize(
+        "source, dest",
+        [("source", "dest"), (["source"], ["dest"]), ({"a": 1}, {"b": 2}), (7, 3)],
+        ids=["str", "list", "dict", "int"],
+    )
+    def test_load_state_dict_keeps_own_folder(
+        self, tmp_path, source, dest, source_kind, share_dest, legacy
+    ):
+        # #4384: the entry took the folder and the shared object of the source,
+        # and the next write overwrote the files of the source
+        def make(value):
+            entry = NonTensorData(value, batch_size=[2])
+            return TensorDict(
+                x=torch.zeros(2), s=entry, n={"t": entry.clone()}, batch_size=[2]
+            )
+
+        def read(name):
+            saved = TensorDict.load_memmap(tmp_path / name)
+            return saved["s"], saved["n", "t"]
+
+        src, dst = make(source), make(dest)
+        if source_kind == "shared":
+            src.share_memory_()
+        else:
+            src.memmap_(
+                tmp_path / "src", share_non_tensor=source_kind == "memmap_shared"
+            )
+        dst.memmap_(tmp_path / "dst", share_non_tensor=share_dest)
+        sd = src.state_dict()
+        if legacy:
+            # the format before 0.12
+            entry = {
+                "_tensordict": {"__batch_size": src.batch_size, "__device": None},
+                "_non_tensordict": dict(src.get("s")._non_tensordict),
+            }
+            meta = {"__batch_size": src.batch_size, "__device": None}
+            sd = {"x": src["x"], "s": entry, "n": {"t": entry, **meta}, **meta}
+        dst.load_state_dict(sd)
+        assert dst["s"] == dst["n", "t"] == source
+        assert read("dst") == (source, source)
+
+        dst.update_(make(dest))
+        assert dst["s"] == dst["n", "t"] == dest
+        assert read("dst") == (dest, dest)
+        assert src["s"] == src["n", "t"] == source
+        if source_kind != "shared":
+            assert read("src") == (source, source)
+
+    @pytest.mark.parametrize("share", [False, True])
+    def test_load_state_dict_dense_into_memmap(self, tmp_path, share):
+        # #4384: this raised after the tensors were written
+        dst = TensorDict(x=torch.zeros(2), s="old")
+        dst.memmap_(tmp_path, share_non_tensor=share)
+        dst.load_state_dict(TensorDict(x=torch.ones(2), s="new").state_dict())
+        saved = TensorDict.load_memmap(tmp_path)
+        assert dst["s"] == saved["s"] == "new"
+        assert (saved["x"] == 1).all()
+
+    def test_load_state_dict_memmap_other_type(self, tmp_path):
+        # #4384: the source doesn't share its value, so the entry stops sharing
+        # its own, which can't hold another type
+        src = TensorDict(s=NonTensorData(7)).memmap_(tmp_path / "src")
+        dst = TensorDict(s="dest").memmap_(tmp_path / "dst", share_non_tensor=True)
+        dst.load_state_dict(src.state_dict())
+        assert dst["s"] == TensorDict.load_memmap(tmp_path / "dst")["s"] == 7
+        dst.update_(TensorDict(s="later"))
+        assert dst["s"] == TensorDict.load_memmap(tmp_path / "dst")["s"] == "later"
+        assert src["s"] == TensorDict.load_memmap(tmp_path / "src")["s"] == 7
+
+    @pytest.mark.parametrize("value", ["long" * 50, "a\0b", 2**70, True, 7], ids=repr)
+    def test_load_state_dict_value_that_shared_memory_cuts(self, tmp_path, value):
+        # #4384: no value is cut or converted without an error
+        dst = TensorDict(s=NonTensorData(3 if value in (2**70, True) else "dest"))
+        old = dst["s"]
+        dst.memmap_(tmp_path, share_non_tensor=True)
+        sd = TensorDict(s=NonTensorData(value)).state_dict()
+        with pytest.raises(RuntimeError, match="Failed to update 's'"):
+            dst.load_state_dict(sd)
+        assert TensorDict.load_memmap(tmp_path)["s"] == old
+
+    def test_load_state_dict_plain_into_shared_entry(self):
+        # #4384: the entry takes a value that was never shared as it is, so that
+        # it can be pickled
+        td = TensorDict(s=MetaData[str]("old")).share_memory_()
+        td.get("s").load_state_dict(MetaData("new").state_dict())
+        assert pickle.loads(pickle.dumps(td))["s"] == "new"
+
+    @pytest.mark.parametrize("kind", ["shared", "memmap_shared"])
+    def test_load_state_dict_shared_into_rows(self, tmp_path, kind):
+        # #4384: the rows hold the shared object of the whole entry, so a load
+        # into one must not write into it
+        td = TensorDict(s=NonTensorData("old", batch_size=[2]), batch_size=[2])
+        if kind == "shared":
+            td.share_memory_()
+        else:
+            td.memmap_(tmp_path, share_non_tensor=True)
+        rows = [td[0], td[1]]
+        for row, value in zip(rows, "ab"):
+            row.load_state_dict(TensorDict(s=value).share_memory_().state_dict())
+        assert [row["s"] for row in rows] == ["a", "b"]
+
+    def test_shared_list_and_dict_read_in_one_request(self, monkeypatch):
+        # #4384: one request for each item took 2 ms for 100 items, and another
+        # process could write in between
+        td = TensorDict(l=NonTensorData([1, 2]), d=NonTensorData({"a": 1}))
+        td.share_memory_()
+        calls = []
+        call = BaseProxy._callmethod
+
+        def count(self, name, *args):
+            calls.append(name)
+            return call(self, name, *args)
+
+        monkeypatch.setattr(BaseProxy, "_callmethod", count)
+        assert (td["l"], td["d"]) == ([1, 2], {"a": 1})
+        assert calls == ["__getitem__", "copy"]
+
+    def test_memmap_shared_list_set_itself(self, tmp_path):
+        # #4384: the write emptied the list before it read it
+        for value in (["a", "b"], {"a": 1}):
+            td = TensorDict(s=NonTensorData(value))
+            td.memmap_(tmp_path, share_non_tensor=True)
+            td.set_("s", td.get("s"))
+            assert td["s"] == value
+            assert TensorDict.load_memmap(tmp_path)["s"] == value
+
     @pytest.mark.parametrize("value", ["abc", 3, float("nan")], ids=str)
     def test_shared_metadata_setitem_warning(self, value):
         # #4039: the value of a result is compared with the shared one
