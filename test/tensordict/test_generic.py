@@ -11904,12 +11904,18 @@ print("done")
             assert member._non_tensordict["data"] is slot
 
     def test_load_state_dict_copy_of_shared_into_shared(self):
-        # since #4067, a copy of a shared tensordict holds a plain string: its
-        # state dict raised after the tensors were written
-        src = TensorDict(a=torch.ones(2), s="new").share_memory_().to_tensordict()
-        dst = TensorDict(a=torch.zeros(2), s="old").share_memory_()
-        dst.load_state_dict(src.state_dict())
-        assert dst["s"] == "new" and (dst["a"] == 1).all()
+        # since #4067, the rows of a shared tensordict at a mask or an index
+        # tensor hold a plain string: their state dict raised after the tensors
+        # were written
+        src = TensorDict(
+            a=torch.ones(2), s=NonTensorData("new", batch_size=[2]), batch_size=[2]
+        ).share_memory_()
+        for index in (torch.tensor([True, True]), torch.tensor([0, 1])):
+            dst = TensorDict(
+                a=torch.zeros(2), s=NonTensorData("old", batch_size=[2]), batch_size=[2]
+            ).share_memory_()
+            dst.load_state_dict(src[index].state_dict())
+            assert dst["s"] == "new" and (dst["a"] == 1).all()
         # the rows of an entry hold one shared object: each gets its own
         entry = NonTensorData("old", batch_size=[2])
         td = TensorDict(s=entry, batch_size=[2]).share_memory_()
@@ -11919,7 +11925,8 @@ print("done")
         assert [row["s"] for row in rows] == ["a", "b"]
         # a value that shared memory cuts or converts still raises
         for value in ("a\0b", 2**70, None, b"b"):
-            sd = TensorDict(a=torch.ones(2), s=NonTensorData(value)).state_dict()
+            entry = NonTensorData(value, batch_size=[2])
+            sd = TensorDict(a=torch.ones(2), s=entry, batch_size=[2]).state_dict()
             with pytest.raises(RuntimeError, match="Failed to update 's'"):
                 dst.load_state_dict(sd)
 

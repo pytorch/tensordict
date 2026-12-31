@@ -9381,7 +9381,11 @@ class TestTensorDictParams:
         params.update_(make(2.0, type(value)()))
         assert params["s"] == type(value)()
 
-    @pytest.mark.parametrize("value", [None, b"n", (1, 2), 2**70, "a\0b"], ids=repr)
+    @pytest.mark.parametrize(
+        "value",
+        [None, b"n", (1, 2), 2**70, "a\0b", "x\ud800", [lambda: 1], {"f": lambda: 1}],
+        ids=["None", "bytes", "tuple", "big int", "NUL", "surrogate", "list", "dict"],
+    )
     def test_load_state_dict_unshareable_into_shared(self, value):
         # since #4232: shared memory can't hold these values as they are. The
         # tensors load, and the entry keeps its value

@@ -10028,7 +10028,11 @@ def _new_shared_value(entry, value):
             and not (_MP_MANAGER is None and multiprocessing.current_process().daemon)
         )
     ):
-        return _share_memory_nontensor(value, manager=None)
+        try:
+            return _share_memory_nontensor(value, manager=None)
+        except Exception:
+            # such as a lone surrogate, or a list with a lambda
+            return NO_DEFAULT
     return NO_DEFAULT
 
 
