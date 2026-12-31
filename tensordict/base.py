@@ -3697,6 +3697,9 @@ def _holds_string(entry: Any) -> bool:
     """Whether a row of the non-tensor data ``entry`` holds a ``str`` or ``bytes``."""
     if _is_tensorclass(type(entry)):
         return isinstance(entry.data, (str, bytes))
+    if not _is_tensor_collection(type(entry)):
+        # a TensorDictStore gives the value itself
+        return isinstance(entry, (str, bytes))
     for row in entry.tensordicts:
         # perf: a number is read directly
         fields = getattr(row, "_non_tensordict", None)

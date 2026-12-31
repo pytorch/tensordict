@@ -3255,6 +3255,14 @@ class PersistentTensorDict(
             return NonTensorData
         return torch.Tensor
 
+    # Override: inspects the nodes only, where TensorDictBase reads each entry.
+    @property
+    def _has_non_tensor(self):
+        return any(
+            self.entry_class(key) is not torch.Tensor
+            for key in self.keys(True, True, is_leaf=_is_leaf_nontensor)
+        )
+
     # Override: the file reads give copies, so the fill is written to the
     # arrays directly, without reading them.
     def _masked_fill_(self, mask, value):
