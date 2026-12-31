@@ -2727,6 +2727,35 @@ class TestNonTensorData:
         assert (dest["x"] == 1).all()
         assert dest.get("s").tolist() == new
 
+    @pytest.mark.parametrize("last", [False, True])
+    @pytest.mark.parametrize("method", ["update_", "copy_", "update_at_"])
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize("other", [None, "tensor"])
+    def test_update__lazy_stack_of_lazy_stacks_of_other_members(
+        self, other, nested, method, last
+    ):
+        # an inner stack whose first or last member has no "s", or a tensor
+        def member(**entries):
+            td = TensorDict(x=torch.zeros(2), batch_size=[2], **entries)
+            return TensorDict(n=td, batch_size=[2]) if nested else td
+
+        def make():
+            entries = {} if other is None else {"s": torch.zeros(2)}
+            members = [member(**entries), member(s=NonTensorStack("a", "b"))]
+            return lazy_stack(members[::-1] if last else members)
+
+        dest = lazy_stack([make(), make()])
+        source = TensorDict(x=torch.ones(2, 2, 2), s=NonTensorStack("p", "q"))
+        if nested:
+            source = TensorDict(n=source)
+        args = ((),) if method == "update_at_" else ()
+        getattr(dest, method)(source, *args)
+        for inner in dest.tensordicts:
+            for td in inner.tensordicts:
+                assert (td["n", "x"] == 1).all() if nested else (td["x"] == 1).all()
+            td = inner.tensordicts[0 if last else 1]
+            assert td.get(("n", "s") if nested else "s").tolist() == ["p", "q"]
+
     @pytest.mark.parametrize("key", ["0", "n"])
     def test_update__stack_into_data_warning_names_the_key(self, key):
         # also next to a lazy stack, and where a key is a digit
