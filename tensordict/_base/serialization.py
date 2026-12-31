@@ -2345,7 +2345,10 @@ class _Serialization:
                 shared between the processes of the node, so that an in-place
                 write of a non-tensor entry in one process is seen by the
                 others. Many non-tensor leaves (for example a large stack of
-                non-tensor data) can use up the memory. Defaults to ``False``.
+                non-tensor data) can use up the memory. The process that makes
+                the tensordict must keep it as long as others use it: they can
+                read the values of another tensordict once it is freed.
+                Defaults to ``False``.
             existsok (bool, optional): if ``False``, a file that already exists
                 at the path of a leaf raises a ``RuntimeError``. If ``True``,
                 it is overwritten. Defaults to ``True``.
@@ -2571,8 +2574,9 @@ class _Serialization:
                 returns a :class:`~tensordict.utils.TensorDictFuture` while
                 the threads write the files. Defaults to ``False``.
             share_non_tensor (bool, optional): if ``True``, non-tensor data is
-                shared between the processes of the node. Defaults to
-                ``False``.
+                shared between the processes of the node. The process that
+                makes the tensordict must keep it as long as others use it.
+                Defaults to ``False``.
             robust_key (bool, optional): if ``True``, keys are percent-encoded
                 in file names, so that every file stays inside ``prefix``.
                 Defaults to ``True``.
@@ -2671,7 +2675,10 @@ class _Serialization:
                 shared between the processes of the node, so that an in-place
                 write of a non-tensor entry in one process is seen by the
                 others. Many non-tensor leaves (for example a large stack of
-                non-tensor data) can use up the memory. Defaults to ``False``.
+                non-tensor data) can use up the memory. The process that makes
+                the tensordict must keep it as long as others use it: they can
+                read the values of another tensordict once it is freed.
+                Defaults to ``False``.
             existsok (bool, optional): if ``False``, a file that already exists
                 at the path of a leaf (or at the archive path) raises a
                 ``RuntimeError``. If ``True``, it is overwritten. Defaults to
@@ -2949,7 +2956,10 @@ class _Serialization:
                 shared between the processes of the node, so that an in-place
                 write of a non-tensor entry in one process is seen by the
                 others. Many non-tensor leaves (for example a large stack of
-                non-tensor data) can use up the memory. Defaults to ``False``.
+                non-tensor data) can use up the memory. The process that makes
+                the tensordict must keep it as long as others use it: they can
+                read the values of another tensordict once it is freed.
+                Defaults to ``False``.
             robust_key (bool, optional): if ``True``, keys are percent-encoded
                 in file and directory names (``"a/b"`` is written to
                 ``a%2Fb.memmap``), so that every file stays inside ``prefix``.

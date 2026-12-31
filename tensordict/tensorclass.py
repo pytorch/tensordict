@@ -3335,11 +3335,17 @@ def _memmap_(
     share_non_tensor: bool = False,
     existsok: bool = True,
     robust_key,
-    non_tensordict: dict | None = None,
 ):
-    if non_tensordict is None:
-        non_tensordict = self._non_tensordict
-    _non_tensordict = dict(non_tensordict)
+    _non_tensordict = dict(self._non_tensordict)
+    if isinstance(self, NonTensorDataBase) and self._metadata is not None:
+        # memmap_prefix, memmaped and _share_non_tensor describe the current
+        # memmap, not the data: leave them out of meta.json (memmap_prefix is
+        # a Path, which would be pickled into other.pickle).
+        _non_tensordict["_metadata"] = {
+            key: value
+            for key, value in self._metadata.items()
+            if key not in ("memmap_prefix", "memmaped", "_share_non_tensor")
+        } or None
     cls = type(self)
 
     if not memmaped and prefix is not None:
@@ -6524,13 +6530,15 @@ def _in_own_folder(self, non_tensor: dict[str, Any]) -> dict[str, Any]:
     non_tensor["_metadata"] = {**metadata, "_share_non_tensor": shares}
     if "data" in non_tensor:
         value = _from_shared_nontensor(non_tensor["data"])
-        if value is not non_tensor["data"]:
-            if shares:
-                # not the object of self, which other rows of the entry can hold
-                value = _share_memory_nontensor(value, manager=None)
-        elif shares and _holds_unchanged(own["data"], value):
+        plain = value is non_tensor["data"]
+        # Other processes read the object of self, so keep it (#4392). A row,
+        # which has no folder, holds that of the whole entry: it gets its own.
+        keep = plain or self._tensordict._memmap_prefix is not None
+        if shares and keep and _holds_unchanged(own["data"], value):
             _update_shared_nontensor(own["data"], value)
             value = own["data"]
+        elif shares and not plain:
+            value = _share_memory_nontensor(value, manager=None)
         # another plain value stays as it is, and the write that follows in the
         # parent raises
         non_tensor["data"] = value
@@ -7687,25 +7695,19 @@ class NonTensorDataBase(TensorClass):
                 else:
                     self._non_tensordict["data"] = data
                 if not _is_memmaped_from_above and "memmap_prefix" in self._metadata:
-                    # If the write of the files fails, an entry that is not
-                    # shared is no longer memory-mapped
+                    # A failed write leaves an entry that is not shared not
+                    # memory-mapped, as before. A shared one stays so, and a
+                    # thread that reads it meanwhile gets the value.
                     self._tensordict._is_memmap = share_non_tensor
                     # Write the files only. self._memmap_ would also put a new
                     # shared object in the entry and free the old one, which
                     # other processes still read (#4392).
-                    metadata = dict(self._metadata)
-                    prefix = metadata.pop("memmap_prefix")
-                    for key in ("memmaped", "_share_non_tensor"):
-                        metadata.pop(key, None)
+                    own_prefix = self._tensordict._memmap_prefix
                     _memmap_(
-                        self,
-                        prefix=prefix,
-                        robust_key=True,
-                        non_tensordict={
-                            **self._non_tensordict,
-                            "_metadata": metadata or None,
-                        },
+                        self, prefix=self._metadata["memmap_prefix"], robust_key=True
                     )
+                    # None marks a row, which has no folder: see _in_own_folder
+                    self._tensordict._memmap_prefix = own_prefix
                 return self
             elif not inplace and self.is_locked:
                 raise RuntimeError(_LOCK_ERROR)
@@ -8149,17 +8151,6 @@ class NonTensorDataBase(TensorClass):
             _metadata["memmap_prefix"] = prefix
             _metadata["memmaped"] = memmaped
 
-        # memmap_prefix, memmaped and _share_non_tensor describe the current
-        # memmap, not the data: leave them out of meta.json (memmap_prefix is
-        # a Path, which would be pickled into other.pickle).
-        non_tensordict = dict(self._non_tensordict)
-        if self._metadata is not None:
-            non_tensordict["_metadata"] = {
-                key: value
-                for key, value in self._metadata.items()
-                if key not in ("memmap_prefix", "memmaped", "_share_non_tensor")
-            } or None
-
         out = _memmap_(
             self,
             prefix=prefix,
@@ -8172,7 +8163,6 @@ class NonTensorDataBase(TensorClass):
             share_non_tensor=share_non_tensor,
             existsok=existsok,
             robust_key=robust_key,
-            non_tensordict=non_tensordict,
         )
         _metadata["_share_non_tensor"] = share_non_tensor
         out._non_tensordict["_metadata"] = _metadata
