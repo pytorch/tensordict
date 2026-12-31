@@ -2063,6 +2063,22 @@ def test_compiled_write_uses_the_mask_as_it_is(op, nested):
     assert all(node.args[1].op == "placeholder" for node in writes)
 
 
+@pytest.mark.parametrize("fn", [lambda td: td + 1, TensorDict.mean])
+def test_compiled_call_after_update_non_tensor_rows(fn):
+    # #4374: an eager update_ with new strings per row between the calls does not
+    # change the entry, so the compiled call compiles once
+    graphs = EagerAndRecordGraphs()
+    compiled = torch.compile(fn, backend=graphs, fullgraph=True)
+    td = TensorDict(a=torch.zeros(2), s=NonTensorData("x", batch_size=[2]))
+    td.batch_size = [2]
+    for i in range(12):
+        rows = NonTensorStack(f"call {i}, row 0", f"call {i}, row 1")
+        with pytest.warns(UserWarning, match=r"update_\(\) skipped .*'s'"):
+            td.update_(TensorDict(a=torch.full((2,), i), s=rows, batch_size=[2]))
+        assert (compiled(td)["a"] == fn(td)["a"]).all()
+    assert len(graphs.graphs) == 1
+
+
 @pytest.mark.parametrize("cls", [NonTensorData, MetaData])
 @pytest.mark.parametrize("write", ["setitem", "update_at_"])
 def test_compiled_setitem_non_tensor_rows_new_ints(write, cls):
