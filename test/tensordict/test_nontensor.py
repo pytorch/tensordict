@@ -4828,6 +4828,35 @@ class TestNonTensorData:
         assert dst["s"] == saved["s"] == "new"
         assert (saved["x"] == 1).all()
 
+    def test_load_state_dict_memmap_other_type(self, tmp_path):
+        # #4384: the source doesn't share its value, so the entry stops sharing
+        # its own, which can't hold another type
+        src = TensorDict(s=NonTensorData(7)).memmap_(tmp_path / "src")
+        dst = TensorDict(s="dest").memmap_(tmp_path / "dst", share_non_tensor=True)
+        dst.load_state_dict(src.state_dict())
+        assert dst["s"] == TensorDict.load_memmap(tmp_path / "dst")["s"] == 7
+        dst.update_(TensorDict(s="later"))
+        assert dst["s"] == TensorDict.load_memmap(tmp_path / "dst")["s"] == "later"
+        assert src["s"] == TensorDict.load_memmap(tmp_path / "src")["s"] == 7
+
+    @pytest.mark.parametrize("value", ["long" * 50, "a\0b", 2**70, 7], ids=repr)
+    def test_load_state_dict_value_that_shared_memory_cuts(self, tmp_path, value):
+        # #4384: no value is cut or converted without an error
+        dst = TensorDict(s=NonTensorData(3 if value == 2**70 else "dest"))
+        old = dst["s"]
+        dst.memmap_(tmp_path, share_non_tensor=True)
+        sd = TensorDict(s=NonTensorData(value)).state_dict()
+        with pytest.raises(RuntimeError, match="Failed to update 's'"):
+            dst.load_state_dict(sd)
+        assert TensorDict.load_memmap(tmp_path)["s"] == old
+
+    def test_load_state_dict_plain_into_shared_entry(self):
+        # #4384: the entry takes a value that was never shared as it is, so that
+        # it can be pickled
+        td = TensorDict(s=MetaData[str]("old")).share_memory_()
+        td.get("s").load_state_dict(MetaData("new").state_dict())
+        assert pickle.loads(pickle.dumps(td))["s"] == "new"
+
     @pytest.mark.parametrize("source", ["source", "long" * 50, 7], ids=str)
     def test_load_state_dict_shared_keeps_apart(self, source):
         # #4384: a later write changed the string of the source too
