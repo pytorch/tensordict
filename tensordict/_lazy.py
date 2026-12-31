@@ -2029,7 +2029,7 @@ class LazyStackedTensorDict(TensorDictBase):
     # stack dim. None if these dims have no names.
     _empty_stack_names = None
     _lazy = True
-    _set_at_each_key_skips_non_tensor = True
+    _set_at_str_takes_index_read = True
     _leaves_built_on_read = True
     _inplace_shape_ops_unsupported = True
     _flatten_lenient = True
@@ -3417,7 +3417,6 @@ class LazyStackedTensorDict(TensorDictBase):
                 if (
                     isinstance(original, _SCALAR_OR_LIST_TYPES)
                     and entry._has_non_tensor
-                    and not (self._is_shared or self._is_memmap)
                 ):
                     # as td[index] = value does, which leaves the non-tensor
                     # entries unchanged
@@ -3497,9 +3496,7 @@ class LazyStackedTensorDict(TensorDictBase):
             member_index = () if member_index is None else member_index
             # only TensorDict and LazyStackedTensorDict members take
             # index_read; tensorclasses do not have the attribute
-            if index_read and getattr(
-                type(td), "_set_at_each_key_skips_non_tensor", False
-            ):
+            if index_read and getattr(type(td), "_set_at_str_takes_index_read", False):
                 td._set_at_str(
                     key,
                     value,
