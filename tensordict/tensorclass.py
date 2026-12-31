@@ -7676,18 +7676,25 @@ class NonTensorDataBase(TensorClass):
                     _update_shared_nontensor(self._non_tensordict["data"], data)
                 else:
                     self._non_tensordict["data"] = data
-                # Force json update by setting is memmap to False
                 if not _is_memmaped_from_above and "memmap_prefix" in self._metadata:
-                    self._tensordict._is_memmap = False
-                    self._memmap_(
-                        prefix=self._metadata["memmap_prefix"],
-                        copy_existing=False,
-                        executor=None,
-                        futures=None,
-                        inplace=True,
-                        like=False,
-                        share_non_tensor=share_non_tensor,
+                    # If the write of the files fails, an entry that is not
+                    # shared is no longer memory-mapped
+                    self._tensordict._is_memmap = share_non_tensor
+                    # Write the files only. self._memmap_ would also put a new
+                    # shared object in the entry and free the old one, which
+                    # other processes still read (#4392).
+                    metadata = dict(self._metadata)
+                    prefix = metadata.pop("memmap_prefix")
+                    for key in ("memmaped", "_share_non_tensor"):
+                        metadata.pop(key, None)
+                    _memmap_(
+                        self,
+                        prefix=prefix,
                         robust_key=True,
+                        non_tensordict={
+                            **self._non_tensordict,
+                            "_metadata": metadata or None,
+                        },
                     )
                 return self
             elif not inplace and self.is_locked:

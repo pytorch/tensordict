@@ -5708,6 +5708,95 @@ class TestNonTensorData:
             assert copy["n"] == 3.5
             assert copy["sub", "s"] == "x"
 
+    @staticmethod
+    def _write_and_read_in_turns(td, keys, pipe):
+        while True:
+            key, value = pipe.recv()
+            if key is not None:
+                td.set_(key, NonTensorData(value))
+            pipe.send([td[key] for key in keys])
+
+    @pytest.mark.parametrize(
+        "start_method", ["fork", pytest.param("spawn", marks=pytest.mark.slow)]
+    )
+    def test_memmap_shared_value_in_other_process(self, start_method, tmp_path):
+        # #4392: a write put a new shared object in the entry, so another
+        # process read an old value, or the value of another entry. The two
+        # processes take turns here: no read runs next to a write.
+        if start_method == "fork" and sys.platform != "linux":
+            pytest.skip("fork() is only safe on Linux")
+        make = {
+            "s": lambda i: f"s{i}",
+            "other": lambda i: "other" * i,
+            ("nested", "s"): lambda i: f"nested{i}",
+            "i": lambda i: i,
+            "f": lambda i: i + 0.5,
+            "d": lambda i: {f"k{i}": i},
+            "l": lambda i: [i] * i,
+        }
+        td = TensorDict(x=torch.zeros(2))
+        for key, value in make.items():
+            td.set_non_tensor(key, value(1))
+        td.memmap_(tmp_path, share_non_tensor=True)
+        pipe, end = mp.get_context(start_method).Pipe()
+        process = mp.get_context(start_method).Process(
+            target=self._write_and_read_in_turns, args=(td, list(make), end)
+        )
+        process.start()
+        end.close()
+        expected = [td[key] for key in make]
+        try:
+            for i in range(2, 8):
+                for n, (key, value) in enumerate(make.items()):
+                    if i % 3:
+                        td.set_(key, NonTensorData(value(i)))
+                        pipe.send((None, None))
+                    else:
+                        pipe.send((key, value(i)))
+                    expected[n] = value(i)
+                    assert pipe.poll(60)
+                    assert pipe.recv() == expected
+                    assert [td[key] for key in make] == expected
+                    loaded = TensorDict.load_memmap(tmp_path)
+                    assert [loaded[key] for key in make] == expected
+        finally:
+            process.kill()
+            process.join()
+
+    def test_memmap_shared_value_read_during_write(self, tmp_path, monkeypatch):
+        # #4392: while the file was written, a read in another thread returned
+        # the shared object instead of its value
+        td = TensorDict(s="old").memmap_(tmp_path, share_non_tensor=True)
+        tc = sys.modules["tensordict.tensorclass"]
+        dumps, read = json.dumps, []
+
+        def read_and_dump(*args, **kwargs):
+            read.append(td["s"])
+            return dumps(*args, **kwargs)
+
+        monkeypatch.setattr(tc, "json", SimpleNamespace(dumps=read_and_dump))
+        td.update_({"s": "new"})
+        assert read == ["new"]
+
+    def test_memmap_shared_row_sees_all_writes(self, tmp_path):
+        # #4392: a row saw the first write, and none after it
+        td = TensorDict(x=torch.zeros(2), s="a", batch_size=[2])
+        td.memmap_(tmp_path, share_non_tensor=True)
+        row = td[0]
+        for value in "bcd":
+            td.update_({"x": torch.ones(2), "s": value})
+            assert row["s"] == value
+
+    def test_memmap_shared_str_keeps_its_size(self, tmp_path):
+        # #4392: a short value made the shared object smaller, and the next
+        # long one was cut
+        td = TensorDict(s="a" * 300).memmap_(tmp_path, share_non_tensor=True)
+        td.update_({"s": "b"})
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            td.update_({"s": "c" * 200})
+        assert td["s"] == TensorDict.load_memmap(tmp_path)["s"] == "c" * 200
+
     @pytest.mark.parametrize("strategy", ["shared", "memmap"])
     @pytest.mark.parametrize(
         "val1,expected",
