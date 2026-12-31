@@ -1644,6 +1644,24 @@ class TestFromTensordict:
         torch.testing.assert_close(state.to_tensordict(), expected)
         torch.testing.assert_close(lazy_stack(tds).to_tensordict(), expected)
 
+    def test_from_tensordict_masked_fill__calls_the_sources_override(self):
+        # masked_fill_ fills the source through its masked_fill_, which a
+        # subclass may override
+        calls = []
+
+        class Logged(TensorDict):
+            def masked_fill_(self, mask, value):
+                calls.append(mask.tolist())
+                return super().masked_fill_(mask, value)
+
+        class State(TypedTensorDict):
+            a: Tensor
+
+        state = State.from_tensordict(Logged(a=torch.arange(3.0), batch_size=[3]))
+        assert state.masked_fill_(torch.tensor([True, False, True]), 0) is state
+        assert calls == [[True, False, True]]
+        assert state.a.tolist() == [0.0, 1.0, 0.0]
+
     def test_from_tensordict_lazy_stack_nested_zero_(self):
         state, tds = self._make_nested_lazy_state()
         assert state.zero_() is state

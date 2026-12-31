@@ -47,6 +47,7 @@ from tensordict import (
     is_leaf_nontensor,
     lazy_stack,
     LazyStackedTensorDict,
+    Packed,
     PackLayout,
     PersistentTensorDict,
     set_capture_non_tensor_stack,
@@ -95,6 +96,7 @@ from torch.fx.experimental.proxy_tensor import make_fx
 from torch.multiprocessing.reductions import StorageWeakRef
 from torch.nn.parameter import UninitializedTensorMixin
 from torch.overrides import TorchFunctionMode
+from torch.testing._internal.two_tensor import TwoTensor
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._pytree import tree_leaves
 
@@ -22978,14 +22980,16 @@ print("done")
                 leaves = dict(reversed(leaves.items()))
             return TensorDict(leaves, batch_size=[4])
 
+        # since #4368, a mask that is one of the leaves is read before any
+        # leaf is filled, so every leaf is filled
         td, expected = make(), make()
         assert td.masked_fill_(td["done"], 0) is td
-        mask = expected["done"]
+        mask = expected["done"].clone()
         for leaf in expected.values():
             leaf.masked_fill_(expand_as_right(mask, leaf), 0)
         assert (td == expected).all()
         assert (td["done"] == 0).all()
-        assert bool((td["a"] == 0).any()) is not mask_first
+        assert (td["a"][[0, 2]] == 0).all() and (td["b"][[0, 2]] == 0).all()
 
         td, expected = make(), make()
         other = td.apply(lambda x: ~x if x.dtype == torch.bool else -x)
@@ -23005,6 +23009,277 @@ print("done")
         assert (td["scale"] == torch.tensor([1.0, 4.0, 9.0, 16.0])).all()
         scaled_once = (td["a"][:, 0] == torch.tensor([1.0, 8.0, 21.0, 40.0])).all()
         assert bool(scaled_once) is mask_first
+
+    @pytest.mark.parametrize(
+        "op", ["masked_fill_", "setitem", "update_at_", "update_at_broadcast"]
+    )
+    @pytest.mark.parametrize("view", [None, "squeeze", "view"])
+    @pytest.mark.parametrize("kind", ["dense", "memmap", "sub", "lazy_views"])
+    def test_mask_is_an_entry(self, op, view, kind, tmp_path):
+        # #4368: a mask that is one of the entries (td["done"]) writes every
+        # entry, the ones after it included
+        def make():
+            done = torch.tensor([True, False, True, False])
+            return TensorDict(
+                {
+                    "done": done if view is None else done.unsqueeze(-1),
+                    "obs": torch.arange(4.0) + 1,
+                    "next": {"obs": torch.arange(4.0) + 1},
+                },
+                batch_size=[4],
+            )
+
+        def write(td, mask):
+            if view == "squeeze":
+                mask = mask.squeeze(-1)
+            elif view == "view":
+                mask = mask.view(-1)
+            if op == "masked_fill_":
+                td.masked_fill_(mask, 0)
+            elif op == "setitem":
+                td[mask] = 0
+            elif op == "update_at_":
+                td.update_at_(make()[:2].apply(torch.zeros_like), mask)
+            else:
+                # a value without batch dims: this raised no error before the fix
+                td.update_at_(make()[0].apply(torch.zeros_like), mask)
+
+        td, expected = make(), make()
+        source = td
+        if kind == "memmap":
+            td.memmap_(tmp_path)
+        elif kind == "sub":
+            td = source = torch.stack([td, make()])._get_sub_tensordict(0)
+        elif kind == "lazy_views":
+            if op == "setitem":
+                pytest.skip(
+                    "lazy[m] = 0 stays wrong when m is an entry of the members' source"
+                )
+            # the members are views of td, so td["done"] is their "done"
+            td = LazyStackedTensorDict(*td.unbind(0))
+        write(td, source["done"])
+        write(expected, expected["done"].clone())
+        assert (td == expected).all()
+        assert not td["done"].any()
+        assert (td["next", "obs"] == torch.tensor([0.0, 2.0, 0.0, 4.0])).all()
+
+    def test_masked_fill_calls_the_override_of_a_member(self):
+        # a lazy stack fills each member through its masked_fill_, which a
+        # subclass may override
+        calls = []
+
+        class Logged(TensorDict):
+            def masked_fill_(self, mask, value):
+                calls.append(mask.tolist())
+                return super().masked_fill_(mask, value)
+
+        stack = LazyStackedTensorDict(
+            *[Logged({"obs": torch.arange(2.0) + 1}, batch_size=[2]) for _ in range(2)]
+        )
+        stack.masked_fill_(torch.tensor([[True, False], [False, True]]), 0)
+        assert calls == [[True, False], [False, True]]
+        assert stack["obs"].tolist() == [[0.0, 2.0], [1.0, 0.0]]
+
+        # so does a tensordict with a nested one
+        calls.clear()
+        nested = Logged({"obs": torch.arange(2.0) + 1}, batch_size=[2])
+        td = TensorDict({"nested": nested}, batch_size=[2])
+        td.masked_fill_(torch.tensor([True, False]), 0)
+        assert calls == [[True, False]]
+        assert td["nested", "obs"].tolist() == [0.0, 2.0]
+
+    @pytest.mark.parametrize("op", ["masked_fill_", "setitem", "update_at_"])
+    @pytest.mark.parametrize("kind", ["dense", "tensorclass", "memmap", "lazy"])
+    def test_mask_copied_only_if_it_can_be_an_entry(self, op, kind, monkeypatch):
+        # #4368: a write copies a mask that is an entry, once for all nested
+        # tensordicts, and does not copy a mask that no entry can share. A lazy
+        # stack always copies it.
+        if kind == "lazy" and op != "masked_fill_":
+            pytest.skip("a lazy stack reads the mask into positions")
+
+        @tensorclass
+        class TC:
+            done: torch.Tensor
+            n: TensorDict
+
+        def make():
+            nested = TensorDict(
+                a=torch.ones(3),
+                m=TensorDict(b=torch.ones(3), batch_size=[3]),
+                batch_size=[3],
+            )
+            done = torch.tensor([True, False, True])
+            if kind == "tensorclass":
+                return TC(done=done, n=nested, batch_size=[3])
+            return TensorDict(done=done, n=nested, batch_size=[3])
+
+        clone = torch.Tensor.clone
+        calls = []
+
+        def counted(self, *args, **kwargs):
+            calls.append(self.dtype)
+            return clone(self, *args, **kwargs)
+
+        for mask_is_entry in (False, True):
+            td = source = make()
+            if kind == "lazy":
+                td = LazyStackedTensorDict(source, make(), stack_dim=1)
+            elif kind == "memmap":
+                td = source = source.memmap_()
+            mask = source.get("done") if mask_is_entry else torch.tensor([1, 0, 1]) == 1
+            value = td[:2].apply(torch.zeros_like)
+            monkeypatch.setattr(torch.Tensor, "clone", counted)
+            if op == "masked_fill_":
+                td.masked_fill_(mask, 0)
+            elif op == "setitem":
+                td[mask] = value
+            else:
+                td.update_at_(value, mask)
+            monkeypatch.undo()
+            assert calls == [torch.bool] * (mask_is_entry or kind == "lazy")
+            calls.clear()
+            assert not td.get("done").any()
+            for key in (("n", "a"), ("n", "m", "b")):
+                leaf = td.get(key)
+                assert (leaf[[0, 2]] == 0).all() and (leaf[1] == 1).all()
+
+    @pytest.mark.parametrize("op", ["masked_fill_", "setitem", "update_at_"])
+    @pytest.mark.parametrize(
+        "alias",
+        [
+            "view_dtype",
+            "data",
+            "numpy",
+            "from_numpy",
+            "dlpack",
+            "file",
+            "np_memmap",
+            "wrapper",
+            pytest.param(
+                "shared",
+                marks=pytest.mark.skipif(
+                    sys.platform != "linux", reason="shares a file descriptor"
+                ),
+            ),
+        ],
+    )
+    def test_mask_shares_the_memory_of_an_entry(self, op, alias, tmp_path):
+        # #4368: a mask with the memory of an entry is copied, also if it has
+        # another dtype, another storage object on the same memory, or is a
+        # tensor subclass that wraps the entry
+        done = torch.tensor([True, False, True])
+        if alias == "view_dtype":
+            done = done.to(torch.uint8)
+            mask = done.view(torch.bool)
+        elif alias == "data":
+            mask = done.data
+        elif alias == "wrapper":
+            mask = TwoTensor(done, done)
+        elif alias == "numpy":
+            mask = torch.from_numpy(done.numpy())
+        elif alias == "from_numpy":
+            done, mask = torch.from_numpy(done.numpy()), done
+        elif alias == "dlpack":
+            done, mask = torch.from_dlpack(done), done
+        elif alias == "file":
+            path = str(tmp_path / "done")
+            done.numpy().tofile(path)
+            done, mask = (
+                torch.from_file(path, shared=True, size=3, dtype=torch.bool)
+                for _ in range(2)
+            )
+        elif alias == "shared":
+            # another mapping of the same shared memory
+            mask = done.share_memory_()
+            fd, size = mask.untyped_storage()._share_fd_cpu_()
+            storage = torch.UntypedStorage._new_shared_fd_cpu(fd, size)
+            done = torch.empty(0, dtype=torch.bool).set_(storage)[:3]
+        else:
+            path = tmp_path / "done"
+            done.numpy().tofile(path)
+            done, mask = (
+                torch.from_numpy(np.memmap(path, dtype=bool, mode="r+"))
+                for _ in range(2)
+            )
+        td = TensorDict(done=done, obs=torch.ones(3), batch_size=[3])
+        if op == "masked_fill_":
+            td.masked_fill_(mask, 0)
+        elif op == "setitem":
+            td[mask] = 0
+        else:
+            td.update_at_(td[0].apply(torch.zeros_like), mask)
+        assert td["obs"].tolist() == [0.0, 1.0, 0.0]
+        assert not (mask.a if alias == "wrapper" else mask).any()
+
+    @pytest.mark.parametrize("op", ["masked_fill_", "setitem", "update_at_"])
+    @pytest.mark.parametrize("kind", ["dense", "typed", "lazy"])
+    def test_mask_is_an_entry_of_a_nested_tensordict(self, op, kind):
+        # #4368: the entries after the nested tensordict are written too
+        done = torch.tensor([True, False, True])
+        nested = TensorDict(done=done, batch_size=[3])
+        if kind == "typed":
+
+            class State(TypedTensorDict):
+                done: torch.Tensor
+
+            nested = State.from_tensordict(nested)
+        elif kind == "lazy":
+            nested = LazyStackedTensorDict(nested, nested.clone(), stack_dim=1)
+        td = TensorDict(n=nested, obs=torch.ones(3), batch_size=[3])
+        value = td[0].apply(torch.zeros_like)
+        if op == "masked_fill_":
+            td.masked_fill_(done, 0)
+        elif op == "setitem":
+            td[done] = value
+        else:
+            td.update_at_(value, done)
+        assert td["obs"].tolist() == [0.0, 1.0, 0.0]
+        assert not td["n", "done"].any()
+
+    @pytest.mark.parametrize("op", ["masked_fill_", "setitem"])
+    @pytest.mark.parametrize("mask_is_entry", [False, True])
+    def test_mask_of_a_batch_with_a_packed_entry(self, op, mask_is_entry, monkeypatch):
+        # #4368: the mask can be an entry of the rows, if each sample has one
+        done = torch.tensor([True, False, True])
+        rows = TensorDict(done=done, batch_size=[3])
+        packed = Packed(rows, counts=torch.ones(3, dtype=torch.long))
+        td = TensorDict(p=packed, obs=torch.ones(3), batch_size=[3])
+        mask = done if mask_is_entry else torch.tensor([1, 0, 1]) == 1
+        clone = torch.Tensor.clone
+        copied = []
+
+        def counted(self, *args, **kwargs):
+            copied.append(self is mask)
+            return clone(self, *args, **kwargs)
+
+        monkeypatch.setattr(torch.Tensor, "clone", counted)
+        if op == "masked_fill_":
+            td.masked_fill_(mask, 0)
+        else:
+            td[mask] = 0
+        assert any(copied) is mask_is_entry
+        assert td["obs"].tolist() == [0.0, 1.0, 0.0]
+        assert not done.any()
+
+    def test_mask_made_in_inference_mode_with_grad(self):
+        # autograd cannot save an inference tensor: the write uses a copy
+        with torch.inference_mode():
+            mask = torch.tensor([True, False, True])
+        weight = torch.ones(3, requires_grad=True)
+        td = TensorDict(a=weight * 2, batch_size=[3])
+        td[mask] = TensorDict(a=torch.zeros(()))
+        td["a"].sum().backward()
+        assert weight.grad.tolist() == [0.0, 2.0, 0.0]
+
+    def test_mask_is_an_entry_without_the_storage_counts(self, monkeypatch):
+        # torch has no public count of the users of a storage: without the
+        # private one, every mask is copied
+        monkeypatch.delattr(torch._C, "_storage_Use_Count")
+        for mask_is_entry in (False, True):
+            done = torch.tensor([True, False, True])
+            td = TensorDict(done=done, obs=torch.ones(3), batch_size=[3])
+            td[td["done"] if mask_is_entry else done.clone()] = 0
+            assert td["obs"].tolist() == [0.0, 1.0, 0.0]
 
     @pytest.mark.parametrize("inplace", [False, True])
     def test_operand_with_grad_expanded_per_leaf(self, inplace):
