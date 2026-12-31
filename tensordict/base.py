@@ -3513,15 +3513,19 @@ def _is_traced_entry(td: Any, index: Tensor, base: Tensor | None) -> bool:
     return False
 
 
-def _is_batch_mask(td: Any, index: Tensor) -> bool:
-    """Whether compiled code can write at ``index.nonzero()`` instead of a copy of the mask ``index``.
+def _is_traced_mask(td: Any, mask: Tensor, base: Tensor | None) -> bool:
+    """Whether compiled code can write at the positions in ``mask``, an entry of ``td``, or at a copy of it.
 
-    For the tracer, a copy of the mask has another number of True elements than
-    the mask, which selected the rows of the value. A mask of another shape is
-    copied, and raises as it is written.
+    A mask of another shape raises as it is written. An integer index that is an
+    entry is used as it is: Inductor would drop its copy, and then write wrong
+    rows into the index itself.
     """
-    n = index.ndim
-    return index.dtype is torch.bool and n > 0 and index.shape == td.batch_size[:n]
+    return (
+        mask.dtype is torch.bool
+        and mask.ndim > 0
+        and _is_traced_entry(td, mask, base)
+        and mask.shape == td.batch_size[: mask.ndim]
+    )
 
 
 def _set_at_each_key(td: TensorDictBase, value: Any, index: IndexType) -> None:
@@ -6087,8 +6091,18 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             # Index with (list,), as __getitem__ does: torch reads a bare nested
             # list, and _SubTensorDict any bare list, as per-dim indices
             index = (index,)
-        elif isinstance(index, Tensor) and not is_compiling():
-            index = _index_to_write_at(self, index)
+        elif isinstance(index, Tensor):
+            if not is_compiling():
+                index = _index_to_write_at(self, index)
+            elif isinstance(value, (TensorDictBase, dict)) and _is_traced_mask(
+                # not index._base: read before the batch size, it adds a graph
+                # break without fullgraph=True
+                self,
+                index,
+                None,
+            ):
+                # a copy would have another number of True rows for the tracer
+                index = index.nonzero().unbind(-1)
 
         # perf: the class first, as isinstance() with an abstract class looks in
         # a cache that all threads share
@@ -6145,17 +6159,6 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
 
             if _PACKED is not None:
                 value = _check_packed_write(self, value, index)
-            if (
-                # here, in the graph of the writes: without fullgraph=True, the
-                # same in a function, or before the batch size, adds a graph break
-                isinstance(index, Tensor)
-                and is_compiling()
-                and _is_traced_entry(self, index, index._base)
-            ):
-                if _is_batch_mask(self, index):
-                    index = index.nonzero().unbind(-1)
-                else:
-                    index = index.clone()
             keys = set(self.keys())
             subtd = None
             for value_key, item in value.items():
@@ -6183,7 +6186,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             if (
                 isinstance(index, Tensor)
                 and is_compiling()
-                and _is_traced_entry(self, index, index._base)
+                and _is_traced_mask(self, index, index._base)
             ):
                 index = index.clone()
             _set_at_each_key(self, value, index)
@@ -10116,12 +10119,9 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         if isinstance(idx, Tensor):
             if not is_compiling():
                 idx = _index_to_write_at(self, idx)
-            elif _is_traced_entry(self, idx, idx._base):
+            elif _is_traced_mask(self, idx, idx._base):
                 # the positions, as in td[idx] = value, which writes nested values
-                if _is_batch_mask(self, idx):
-                    idx = idx.nonzero().unbind(-1)
-                else:
-                    idx = idx.clone()
+                idx = idx.nonzero().unbind(-1)
         for key, value in input_dict_or_td.items():
             firstkey, *nextkeys = _unravel_key_to_tuple(key)
             if keys_to_update:
