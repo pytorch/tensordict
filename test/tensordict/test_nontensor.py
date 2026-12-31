@@ -2491,6 +2491,122 @@ class TestNonTensorData:
         assert (td["x"] == 1).all()
         assert td.get(key).tolist() == ["y", "z", "w"]
 
+    @pytest.mark.parametrize("cls", [NonTensorData, MetaData])
+    @pytest.mark.parametrize("write", ["update_", "copy_", "update_at_"])
+    def test_update__stack_into_data_then_other_ops(self, write, cls):
+        # #4374: update_ put a NonTensorStack in place of a NonTensorData where
+        # the source had one value per row. td.mean(), td.sum(0) and a later
+        # update(inplace=True) then raised.
+        def make():
+            entry = cls("x", batch_size=[3])
+            return TensorDict(a=torch.zeros(3), s=entry, batch_size=[3])
+
+        rows = NonTensorStack("p", "q", "r")
+        source = TensorDict(a=torch.arange(3.0), s=rows, batch_size=[3])
+        td = make()
+        entry = td.get("s")
+        with pytest.warns(UserWarning, match=r"update_\(\) skipped .*'s'.*td\.set\("):
+            if write == "update_at_":
+                td.update_at_(source, ())
+            else:
+                getattr(td, write)(source)
+        assert td.get("s") is entry
+        assert entry.data == "x"
+        assert td.mean()["a"] == 1
+        assert td.sum(0)["a"] == 3
+        assert make().update(td, inplace=True)["a"].tolist() == [0, 1, 2]
+        # what the warning says to do
+        assert td.clone().set("s", rows)["s"] == ["p", "q", "r"]
+        td[:] = source
+        assert td["s"] == ["p", "q", "r"]
+
+    @pytest.mark.parametrize("batch_size", [[3], [3, 2]])
+    @pytest.mark.parametrize("write", ["update_", "copy_"])
+    def test_update__stack_into_data_vmap(self, write, batch_size):
+        # #4374: this raised after the tensors were written
+        td = TensorDict(a=torch.zeros(3, 2), batch_size=batch_size)
+        td.set_non_tensor("s", "x")
+        source = TensorDict(a=torch.ones(3, 2), batch_size=batch_size)
+        texts = NonTensorStack("p", "q", "r")
+        if len(batch_size) == 2:
+            texts = torch.stack([texts, texts], 1)
+        source.set("s", texts)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            result = torch.vmap(lambda x, y: getattr(x, write)(y))(td, source)
+        assert (result["a"] == 1).all()
+        assert (td["a"] == 1).all()
+        assert td["s"] == result["s"] == "x"
+
+    def test_update__stack_into_pickled_shared_data(self):
+        # #4374: a shared tensordict that was pickled, as a queue does, holds an
+        # entry that is not shared. The write raised after the tensors were written.
+        td = TensorDict(a=torch.zeros(3), z=torch.zeros(3), batch_size=[3])
+        td.set_non_tensor("s", "x")
+        td = pickle.loads(pickle.dumps(td.share_memory_()))
+        source = TensorDict(a=torch.ones(3), z=torch.ones(3), batch_size=[3])
+        source["s"] = NonTensorStack("p", "q", "r")
+        with pytest.warns(UserWarning, match=r"update_\(\) skipped .*'s'"):
+            td.update_(source)
+        assert (td["a"] == 1).all() and (td["z"] == 1).all()
+        assert td["s"] == "x"
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_update__stack_into_lazy_stack_data_warns_once(self, nested):
+        # the warning names an entry of a lazy stack once, not once per member
+        def make(value, x):
+            td = TensorDict(x=torch.full((3,), x), batch_size=[3])
+            td.set("s", value)
+            stack = lazy_stack([td, td.clone()])
+            return TensorDict(k=stack, batch_size=[2, 3]) if nested else stack
+
+        key = ("k", "s") if nested else "s"
+        td = make(NonTensorData("x", batch_size=[3]), 0.0)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            td.update_(make(NonTensorStack("p", "q", "r"), 1.0))
+        (warning,) = [w for w in caught if "skipped" in str(w.message)]
+        assert f"entries [{key!r}] of" in str(warning.message)
+        assert td.get(key).tolist() == [["x"] * 3] * 2
+
+    @pytest.mark.parametrize("cls", [NonTensorData, MetaData])
+    def test_update__lazy_stack_strings_next_to_nested_string(self, cls):
+        # #3671: a list of strings goes to the members of a lazy stack, one each.
+        # If the dict also has a nested dict that holds only a string, the members
+        # keep their value, with a warning: td.mean() raised after the write.
+        def make():
+            return lazy_stack(
+                [TensorDict(x=torch.zeros(1), s=cls("x")) for _ in range(2)], 0
+            )
+
+        td = make()
+        value = {"x": torch.ones(2, 1), "s": ["p", "q"]}
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            td.update_(value)
+        assert td["s"] == ["p", "q"]
+        td = make()
+        with pytest.warns(UserWarning, match=r"entries \['s'\] of") as caught:
+            td.update_({**value, "next": {"other": "y"}})
+        assert len(caught) == 1
+        assert (td["x"] == 1).all()
+        assert td[0]["s"] == td[1]["s"] == "x"
+        if cls is MetaData:
+            assert (td.mean()["x"] == 1).all()
+
+    def test_update__lazy_stack_of_lazy_stacks_keeps_strings(self):
+        # the same for a lazy stack of lazy stacks: a stack that is built from the
+        # one value of each member is not an entry with one value per row
+        def make():
+            return lazy_stack([TensorDict(x=torch.zeros(()), s="x") for _ in range(3)])
+
+        td = lazy_stack([make(), make()])
+        text = NonTensorStack(*[NonTensorData("p", batch_size=[3])] * 2)
+        value = {"x": torch.ones(2, 3), "s": text, "next": {"other": "y"}}
+        with pytest.warns(UserWarning, match=r"update_\(\) skipped .*'s'"):
+            td.update_(value)
+        assert td.get("s").tolist() == [["x"] * 3] * 2
+
     @pytest.mark.parametrize("write", ["update_", "copy_", "update_at_"])
     def test_update__one_row_stack_broadcasts(self, write):
         # #3506: a NonTensorStack of one row goes to every row, as the tensors
@@ -2570,6 +2686,52 @@ class TestNonTensorData:
         dest.update_(source)
         assert (dest["x"] == 1).all()
         assert dest.get("s").tolist() == [["p", "q", "r"], ["p", "q", "r"]]
+
+    @pytest.mark.parametrize("rows", [2, 3])
+    def test_update__lazy_stack_of_lazy_stacks_takes_rows(self, rows):
+        # members that hold one string per row take the rows, also next to a
+        # nested dict that holds only a string
+        def make(prefix):
+            return [
+                [[f"{prefix}{i}{j}{k}" for k in range(rows)] for j in range(2)]
+                for i in range(2)
+            ]
+
+        dest = lazy_stack(
+            [
+                lazy_stack(
+                    [
+                        TensorDict(
+                            x=torch.zeros(rows),
+                            s=NonTensorStack(*values),
+                            batch_size=[rows],
+                        )
+                        for values in inner
+                    ]
+                )
+                for inner in make("old")
+            ]
+        )
+        new = make("new")
+        dest.update_({"x": torch.ones(2, 2, rows), "s": new, "next": {"other": "y"}})
+        assert (dest["x"] == 1).all()
+        assert dest.get("s").tolist() == new
+
+    @pytest.mark.parametrize("key", ["0", "n"])
+    def test_update__stack_into_data_warning_names_the_key(self, key):
+        # also next to a lazy stack, and where a key is a digit
+        def make(**entries):
+            nested = TensorDict(x=torch.zeros(2), batch_size=[2], **entries)
+            stack = lazy_stack([nested.clone(), nested.clone()], 1)
+            return TensorDict({key: nested, "lazy": stack}, batch_size=[2])
+
+        dest = make(s=NonTensorData("old", batch_size=[2]))
+        source = make(s=NonTensorStack("a", "b"))
+        with pytest.warns(UserWarning, match=r"update_\(\) skipped") as record:
+            dest.update_(source)
+        (message,) = [str(w.message) for w in record if "skipped" in str(w.message)]
+        assert repr((key, "s")) in message
+        assert repr(("lazy", "s")) in message
 
     def test_update__lazy_stack_dict_with_nested_string(self):
         # #3671: a lazy stack gives each member its row of a list of strings,

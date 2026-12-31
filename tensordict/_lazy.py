@@ -98,7 +98,9 @@ from tensordict.base import (
     _set_lazy_stack_type,
     _StackedOther,
     _unwrap,
+    _unwrap_tensorclass,
     _UPDATE_ROOT,
+    _warn_update_kept,
     _write_back_members,
     _Written,
     CompatibleType,
@@ -6208,9 +6210,12 @@ class LazyStackedTensorDict(TensorDictBase):
                         non_blocking,
                     )
                     raise
+            kept = []
             for plan in plans:
                 if plan is not None and plan[2] is not None:
-                    plan[2]()
+                    kept += plan[2]() or ()
+            if kept:
+                _warn_update_kept(kept)
         finally:
             if roots is not None:
                 _UPDATE_ROOT.roots = roots
@@ -6219,7 +6224,7 @@ class LazyStackedTensorDict(TensorDictBase):
     # Override: joins the plans of the members.
     def _update_plan(
         self, input_dict_or_td: TensorDictBase, *, non_blocking: bool
-    ) -> tuple[list[Tensor], list[Tensor], Callable[[], None] | None] | None:
+    ) -> tuple[list[Tensor], list[Tensor], Callable[[], list | None] | None] | None:
         """The plans of the members, joined; ``None`` where a member takes another route of ``update_``.
 
         Called by the ``_update_`` of a lazy stack that stacks ``self``,
@@ -6231,8 +6236,10 @@ class LazyStackedTensorDict(TensorDictBase):
         finishes = [plan[2] for plan in plans if plan[2] is not None]
 
         def finish():
+            kept = []
             for member_finish in finishes:
-                member_finish()
+                kept += member_finish() or ()
+            return kept
 
         return (
             [dest for plan in plans for dest in plan[0]],
@@ -6322,8 +6329,19 @@ class LazyStackedTensorDict(TensorDictBase):
             elif isinstance(value, LazyStackedTensorDict) and not is_compiling():
                 # a NonTensorStack, the only leaf that is a lazy stack
                 dest = member._get_tuple(_unravel_key_to_tuple(key), None)
-                if is_non_tensor(dest) and value.batch_dims > dest.batch_dims:
-                    # one value per member, as for a tensor (#3671)
+                held = _unwrap_tensorclass(member)
+                while isinstance(held, LazyStackedTensorDict) and held.tensordicts:
+                    # its entry is built from those of its members
+                    held = _unwrap_tensorclass(held.tensordicts[0])
+                held = held._get_tuple(_unravel_key_to_tuple(key), None)
+                if (
+                    is_non_tensor(held)
+                    and isinstance(held, LazyStackedTensorDict)
+                    and value.batch_dims > dest.batch_dims
+                ):
+                    # one row per member, as for a tensor (#3530). A member that
+                    # holds one value gets all rows, and update_ then keeps the
+                    # value and warns (#3501)
                     dim = self.stack_dim + value.batch_dims - dest.batch_dims - 1
                     if dim >= 0 and value.batch_size[dim] in (len(self.tensordicts), 1):
                         row = i if value.batch_size[dim] > 1 else 0
