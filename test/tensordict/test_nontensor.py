@@ -1630,6 +1630,28 @@ class TestNonTensorData:
         assert td["n", "x"].tolist() == [value, 1, 1]
         assert td["n", "u"].tolist() == [value % 256, 0, 0]
 
+    @pytest.mark.parametrize("value", [2, 2.0, True, np.float32(2), np.float16(2)])
+    def test_setitem_number_into_view_with_nested_strings(self, value):
+        # a view hands the number itself to a nested tensordict that holds
+        # non-tensor data, and torch casts no NumPy float to an int dtype
+        td = TensorDict(
+            n=TensorDict(
+                x=torch.zeros(3),
+                i=torch.zeros(3, dtype=torch.int64),
+                b=torch.zeros(3, dtype=torch.bool),
+                s=NonTensorStack("a", "b", "c"),
+                j=NonTensorStack(5, 6, 7),
+                batch_size=[3],
+            ),
+            batch_size=[3],
+        )
+        td._get_sub_tensordict(slice(0, 2))[0] = value
+        assert td["n", "x"].tolist() == [float(value), 0, 0]
+        assert td["n", "i"].tolist() == [int(value), 0, 0]
+        assert td["n", "b"].tolist() == [True, False, False]
+        assert td.get(("n", "s")).tolist() == ["a", "b", "c"]
+        assert td.get(("n", "j")).tolist() == [5, 6, 7]
+
     @pytest.mark.parametrize("kind", ["memmap", "views"])
     def test_setitem_number_lazy_stack_members_keep_strings(self, kind, tmp_path):
         # members that are each memory-mapped, or views of one tensordict

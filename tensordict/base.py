@@ -23,6 +23,7 @@ from collections.abc import Iterable, Mapping, MutableMapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from functools import lru_cache, wraps
 from itertools import filterfalse
+from multiprocessing.sharedctypes import SynchronizedBase
 from pathlib import Path
 from textwrap import indent
 from threading import local, RLock
@@ -3543,7 +3544,10 @@ def _set_at_each_key(td: TensorDictBase, value: Any, index: IndexType) -> None:
             continue
         if not eager or _is_non_tensor(type(leaf)):
             if may_skip is None:
-                may_skip = (is_number or not is_compiling()) and td._has_non_tensor
+                # eager: the entry is non-tensor data
+                may_skip = eager or (
+                    (is_number or not is_compiling()) and td._has_non_tensor
+                )
                 if may_skip:
                     stored = value
                     if isinstance(value, (list, tuple, np.ndarray)):
@@ -3698,13 +3702,22 @@ def _holds_string(entry: Any) -> bool:
     if not _is_tensor_collection(type(entry)):
         # a TensorDictStore gives the value itself
         return isinstance(entry, (str, bytes))
+    # perf: the value of a row is read directly, unless shared memory wraps it,
+    # and its type is looked at once
+    others = _NUMBER_TYPES
     for row in entry.tensordicts:
-        # perf: a number is read directly
         fields = getattr(row, "_non_tensordict", None)
-        if (
-            fields is None or type(fields.get("data")) not in _NUMBER_TYPES
-        ) and _holds_string(row):
+        value = NO_DEFAULT if fields is None else fields.get("data", NO_DEFAULT)
+        cls = type(value)
+        if cls in others:
+            continue
+        if value is NO_DEFAULT or issubclass(cls, SynchronizedBase):
+            if _holds_string(row):
+                return True
+        elif issubclass(cls, (str, bytes)):
             return True
+        else:
+            others = others | {cls}
     return False
 
 

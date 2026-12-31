@@ -4059,8 +4059,11 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
                 and not is_tensor_collection(value)
             ):
                 # a nested tensordict tells a number, which it writes into its
-                # tensors only, from a tensor
-                value = original
+                # tensors only, from a tensor. torch casts no NumPy float to an
+                # int dtype
+                value = (
+                    original.item() if isinstance(original, np.generic) else original
+                )
         tensor_out = _set_item(
             tensor_in, idx, value, validated=validated, non_blocking=non_blocking
         )
