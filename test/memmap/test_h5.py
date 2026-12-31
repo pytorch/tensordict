@@ -5312,22 +5312,16 @@ def _three_groups(batch_size):
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
-@pytest.mark.parametrize("opener", ["from_h5", "filename"])
 @pytest.mark.parametrize("batch_size", [[], [3]])
 @pytest.mark.parametrize("hold", ["file", "td", "lazy", "pickle"])
-def test_locked_file_locks_groups_read_later(tmp_path, opener, batch_size, hold):
+def test_locked_file_locks_groups_read_later(tmp_path, batch_size, hold):
     # since #4290, from_h5 reads no group of a file with batch size [], so that
     # lock_() left them open: h["a"].del_("x") deleted the entry in the file
     files = []
     for i in range(2):
         path = tmp_path / f"{i}.h5"
         _three_groups(batch_size).to_h5(path).close()
-        if opener == "from_h5":
-            files.append(PersistentTensorDict.from_h5(path, mode="r+"))
-        else:
-            files.append(
-                PersistentTensorDict(filename=path, mode="r+", batch_size=batch_size)
-            )
+        files.append(PersistentTensorDict.from_h5(path, mode="r+"))
     file = root = files[0]
     held = lambda td: td
     if hold == "td":

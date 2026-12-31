@@ -2666,8 +2666,9 @@ class PersistentTensorDict(
         # metadata flag of the zarr backend) is tracked once per store
         out._backend = self._backend
         out._nested_parent = (weakref.ref(self), key)
-        if self._is_locked:
-            # lock_() locks only the groups that were read before it
+        if self._is_locked and self._backend.restores_metadata:
+            # lock_() locks only the groups that were read before it, and
+            # from_h5 read them all before 0.17
             out._propagate_lock(
                 [*self._lock_parents_weakrefs, weakref.ref(self)],
                 is_compiling=is_compiling(),
