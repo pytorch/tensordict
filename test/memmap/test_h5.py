@@ -5364,6 +5364,18 @@ def test_locked_file_locks_groups_read_later(tmp_path, batch_size, hold):
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_locked_file_given_batch_size_groups_read_later(tmp_path):
+    # with a batch_size, from_h5 read no group before 0.17 either
+    _three_groups([]).to_h5(tmp_path / "file.h5").close()
+    file = PersistentTensorDict.from_h5(
+        tmp_path / "file.h5", mode="r+", batch_size=[]
+    ).lock_()
+    file["a"].del_("x")
+    assert "x" not in file["a"].keys()
+    file.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 def test_locked_file_threads_read_one_group(tmp_path, monkeypatch):
     # since #4290: of two threads that first read a group of a locked file, each
     # got a tensordict of its own, and unlock_() reaches only one of them

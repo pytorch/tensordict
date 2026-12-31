@@ -176,6 +176,9 @@ class _PersistentBackend:
     # set by from_h5, whose h5 files restore their stored batch sizes and
     # names (#3263): an h5 file opened otherwise keeps those of the call
     restores_metadata = False
+    # set by from_h5 without a batch_size, which read every group before 0.17:
+    # lock_() then also covers the groups that are read later
+    locks_later_groups = False
 
     def __init__(self, locking=None):
         self.locking = locking
@@ -2356,6 +2359,7 @@ class PersistentTensorDict(
         # before the check of the batch size, which reads the nested groups
         out._backend.restores_metadata = True
         if batch_size is None:
+            out._backend.locks_later_groups = True
             try:
                 out._restore_batch_size(
                     infer_unfit=auto_batch_size, resized=auto_batch_size
@@ -2666,9 +2670,7 @@ class PersistentTensorDict(
         # metadata flag of the zarr backend) is tracked once per store
         out._backend = self._backend
         out._nested_parent = (weakref.ref(self), key)
-        if self._is_locked and self._backend.restores_metadata:
-            # lock_() locks only the groups that were read before it, and
-            # from_h5 read them all before 0.17
+        if self._is_locked and self._backend.locks_later_groups:
             out._propagate_lock(
                 [*self._lock_parents_weakrefs, weakref.ref(self)],
                 is_compiling=is_compiling(),
@@ -4211,6 +4213,7 @@ class PersistentTensorDict(
             )
             clone.mode = self.mode
             clone._backend.restores_metadata = self._backend.restores_metadata
+            clone._backend.locks_later_groups = self._backend.locks_later_groups
             clone._nested_tensordicts = nested_tds
             clone._link_nested()
             clone._pin_mem = False
