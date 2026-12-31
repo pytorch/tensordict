@@ -9355,12 +9355,11 @@ class TestTensorDictParams:
             sub = TensorDict(v=torch.full((2,), value), t=text)
             return TensorDict(w=torch.full((2,), value), s=text, sub=sub)
 
-        td, src = make(0.0, "old"), make(1.0, "new")
+        params, src = TensorDictParams(make(0.0, "old")), make(1.0, "new")
         if dest == "shared":
-            td["sub"].share_memory_(), src.share_memory_()
+            params.share_memory_(), src.share_memory_()
         else:
-            td["sub"].memmap_(), src.memmap_(share_non_tensor=True)
-        params = TensorDictParams(td, no_convert=True)
+            params.memmap_(), src.memmap_(share_non_tensor=True)
         params.load_state_dict(src.state_dict())
         assert params["s"] == params["sub", "t"] == "new"
         params.update_({("sub", "t"): NonTensorData("later")})
