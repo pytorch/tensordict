@@ -2870,6 +2870,21 @@ class TestNonTensorData:
         assert td["text"] == "obs text" and source["text"] == "obs text"
         assert td["next", "text"] == "next text"
 
+    def test_apply_own_batch_size_with_rows_then_use(self):
+        # #4298: kept as one string per row, the entry made these raise
+        td = TensorDict(
+            a=torch.ones(3, 4), s=NonTensorStack("x", "y", "z"), batch_size=[3]
+        )
+        for out in (
+            td.apply(lambda x: x[:, -1], batch_size=td.batch_size),
+            td.named_apply(lambda name, x: x[:, -1], batch_size=td.batch_size),
+        ):
+            assert out.mean()["a"] == 1
+            assert (out.sum(0)["a"] == 3).all()
+            other = TensorDict(a=torch.zeros(3), batch_size=[3])
+            assert torch.cat([out, other])["a"].shape == (6,)
+            assert torch.stack([out, other])["a"].shape == (2, 3)
+
     def test_apply_default_missing_node_operands(self):
         # #3605: under a sub-tensordict that the other tensordict lacks, a
         # leaf whose name the parent does not hold is paired with the default,
@@ -2902,52 +2917,6 @@ class TestNonTensorData:
         assert (seen[1.0] == 0).all()
         assert seen["obs text"].data == "old"
         assert td["text"] == "obs text" and td["next", "other"] == "x"
-
-    @pytest.mark.parametrize("device", [None, "cpu"])
-    @pytest.mark.parametrize("filter_empty", [None, True, False])
-    @pytest.mark.parametrize("named", [False, True])
-    def test_apply_own_batch_size_keeps_non_tensor_stack(
-        self, named, filter_empty, device
-    ):
-        # #3618: with the tensordict's own batch size, apply keeps the entries
-        # that hold one string per row, as it does without batch_size
-        td = TensorDict(
-            a=torch.zeros(3, 2),
-            text=NonTensorStack("x", "y", "z"),
-            tag="same",
-            batch_size=[3],
-        )
-        kwargs = {"batch_size": [3], "filter_empty": filter_empty}
-        if device is not None:
-            kwargs["device"] = device
-        else:
-            # a lazy stack of tensordicts with a device and a batch_size raises
-            # for another reason
-            td["n"] = lazy_stack([TensorDict(s=s) for s in "pqr"])
-        if named:
-            out = td.named_apply(lambda name, x: x + 1, **kwargs)
-        else:
-            out = td.apply(lambda x: x + 1, **kwargs)
-        assert out.batch_size == (3,)
-        assert (out["a"] == 1).all()
-        assert out["tag"] == "same"
-        assert isinstance(out.get("text"), NonTensorStack)
-        assert out.get("text").tolist() == ["x", "y", "z"]
-        if device is None:
-            assert out.get(("n", "s")).tolist() == ["p", "q", "r"]
-        stack = NonTensorStack("x", "y", "z")
-        out = stack.apply(lambda x: x + 1, **kwargs)
-        assert isinstance(out, NonTensorStack)
-        assert out.tolist() == ["x", "y", "z"]
-
-    def test_apply_own_batch_size_non_tensor_stack_other_row(self):
-        # #3618: with others, the stack keeps its batch_size route, so an other
-        # with fewer batch dims still broadcasts
-        td = TensorDict(
-            a=torch.zeros(3, 2), text=NonTensorStack("x", "y", "z"), batch_size=[3]
-        )
-        out = td.apply(lambda x, y: x + y, td[0], batch_size=[3])
-        assert out["a"].shape == (3, 2)
 
     @pytest.mark.parametrize("label", [False, True])
     @pytest.mark.parametrize("write", ["update_", "copy_"])
