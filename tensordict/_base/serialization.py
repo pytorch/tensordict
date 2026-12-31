@@ -719,12 +719,19 @@ def _build_non_tensor_stack(
     values: list, ndim: int, device: torch.device | None
 ) -> TensorDictBase:
     """The ``NonTensorStack`` with ``ndim`` batch dims whose ``tolist()`` is ``values``."""
-    from tensordict.tensorclass import NonTensorData, NonTensorStack
+    from tensordict.tensorclass import (
+        _from_shared_nontensor,
+        NonTensorData,
+        NonTensorStack,
+    )
 
     if ndim > 1:
         members = [_build_non_tensor_stack(item, ndim - 1, device) for item in values]
     else:
-        members = [NonTensorData(data=item, device=device) for item in values]
+        members = [
+            NonTensorData(data=_from_shared_nontensor(item), device=device)
+            for item in values
+        ]
     return NonTensorStack(*members)
 
 
@@ -1035,6 +1042,11 @@ class _Serialization:
                         for level, level_metadata in _metadata.items()
                     )
                     and not any("." in key for key in sd_keys)
+                    # TensorDictParams passes a state dict that it unflattened
+                    and not any(
+                        isinstance(item, dict) or _is_tensor_collection(type(item))
+                        for item in state_dict.values()
+                    )
                 )
             else:
                 from_flatten = False
@@ -1122,11 +1134,12 @@ class _Serialization:
             and "data" in local_metadata.get("_non_tensor", ())
         ):
             # the state of a NonTensorData: one value for all the elements
-            from tensordict.tensorclass import NonTensorData
+            from tensordict.tensorclass import _from_shared_nontensor, NonTensorData
 
             self.update_(
                 NonTensorData(
-                    local_metadata["_non_tensor"]["data"],
+                    # the state dict of shared data holds its wrapper
+                    _from_shared_nontensor(local_metadata["_non_tensor"]["data"]),
                     batch_size=batch_size,
                     device=self.device,
                 )

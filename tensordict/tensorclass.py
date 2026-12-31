@@ -6448,6 +6448,9 @@ def _load_state_dict(
         for key, value in non_tensor.items():
             if key not in type(self).__dataclass_fields__:
                 raise KeyError(f"Key '{key}' wasn't expected in the state-dict.")
+            if key not in _non_tensordict or not (td._is_shared or td._is_memmap):
+                # the state dict of shared data holds its wrapper
+                value = _from_shared_nontensor(value)
             if key in _non_tensordict:
                 _non_tensordict[key] = value
             elif (
@@ -8724,7 +8727,7 @@ class _MetaDataMeta(_TensorClassMeta):
                     td._is_shared
                     or (td._is_memmap and self._metadata["_share_non_tensor"])
                 ):
-                    value = non_tensor["data"]
+                    value = _from_shared_nontensor(non_tensor["data"])
                     while is_non_tensor(value):
                         value = value.data
                     if not (isinstance(value, dict) and "_non_tensordict" in value):

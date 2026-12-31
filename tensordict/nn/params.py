@@ -1885,18 +1885,20 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
             # TensorDict.load_state_dict reads it as it is (#3534). Load into a
             # copy without values first, to raise before anything is written,
             # then into a tensordict of the parameters and of the non-tensor
-            # entries themselves (#3540).
+            # entries themselves (#3540). The keys match, so strict has nothing
+            # left to check, but a tensorclass would refuse its own string field
+            # when the state dict holds it as an entry of a tensordict.
             empty = self.data._fast_apply(
                 lambda x: torch.empty_like(x, device="meta"), propagate_lock=True
             )
             cast(TensorDictBase, empty).load_state_dict(
-                state_dict, strict=strict, from_flatten=from_flatten
+                state_dict, strict=False, from_flatten=from_flatten
             )
             data = self._param_td._fast_apply(
                 _data_and_non_tensor, is_leaf=_is_leaf_nontensor, propagate_lock=True
             )
             cast(TensorDictBase, data).load_state_dict(
-                state_dict, strict=strict, from_flatten=from_flatten
+                state_dict, strict=False, from_flatten=from_flatten
             )
             return self
 

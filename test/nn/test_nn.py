@@ -9287,6 +9287,50 @@ class TestTensorDictParams:
         assert params["sub", "u"] == "old" and params["sub", "t"] == "old"
         assert "zz" not in params["sub"].keys()
 
+    @pytest.mark.parametrize("strict", [False, True])
+    @pytest.mark.parametrize("root", [False, True])
+    def test_load_state_dict_tensorclass_as_tensordict(self, root, strict):
+        # since #4232, a state dict that holds a tensorclass with a string field
+        # as a tensordict raised a KeyError. The tensors load, and the field
+        # keeps its string.
+        class Data(TensorClass):
+            x: torch.Tensor
+            s: str = "old"
+
+        def make(value, text):
+            data = Data(x=torch.full((3,), value), s=text, batch_size=[3])
+            if not root:
+                n = TensorDict(y=torch.full((3,), value), t=text, batch_size=[3])
+                data = TensorDict(d=data, n=n, batch_size=[3])
+            return TensorDictParams(data, no_convert=True)
+
+        params = make(0.0, "old")
+        sd = make(1.0, "new").to_tensordict().state_dict()
+        assert params.load_state_dict(sd, strict=strict) is params
+        assert all((leaf == 1).all() for leaf in params.values(True, True))
+        assert (params if root else params["d"]).s == "old"
+        if not root:
+            assert params["n", "t"] == "new"
+
+    @pytest.mark.parametrize("assign", [False, True])
+    @pytest.mark.parametrize("strict", [False, True])
+    def test_load_state_dict_tensorclass_as_tensordict_rows(self, strict, assign):
+        # since #4277, the same state dict raised an AttributeError if the field
+        # holds one string per row
+        class Data(TensorClass):
+            x: torch.Tensor
+            s: str
+
+        def make(value, text):
+            data = Data(x=torch.full((2,), value), s=text, batch_size=[2])
+            return TensorDictParams(TensorDict(d=data, batch_size=[2]), no_convert=True)
+
+        params = make(0.0, NonTensorStack("a", "b"))
+        sd = make(1.0, NonTensorStack("c", "d")).to_tensordict().state_dict()
+        params.load_state_dict(sd, strict=strict, assign=assign)
+        assert (params["d"].x == 1).all()
+        assert params["d"].get("s").tolist() == ["a", "b"]
+
     def test_load_state_dict_non_tensor_nested_file(self, tmp_path):
         # #3534: parameters that hold an h5 file take the path that cannot
         # write it, so they write nothing at all rather than part of the
