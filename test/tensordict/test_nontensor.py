@@ -4802,7 +4802,7 @@ class TestNonTensorData:
         dst.memmap_(tmp_path / "dst", share_non_tensor=share_dest)
         sd = src.state_dict()
         if legacy:
-            # the format before 0.11
+            # the format before 0.12
             entry = {
                 "_tensordict": {"__batch_size": src.batch_size, "__device": None},
                 "_non_tensordict": dict(src.get("s")._non_tensordict),
@@ -4831,7 +4831,7 @@ class TestNonTensorData:
     @pytest.mark.parametrize("source", ["source", "long" * 50, 7], ids=str)
     def test_load_state_dict_shared_keeps_apart(self, source):
         # #4384: a later write changed the string of the source too
-        src = TensorDict(s=source).share_memory_()
+        src = TensorDict(s=NonTensorData(source)).share_memory_()
         dst = TensorDict(s="dest").share_memory_()
         shared = dst.get("s")._non_tensordict["data"]
         dst.load_state_dict(src.state_dict())
@@ -4840,8 +4840,9 @@ class TestNonTensorData:
         # the processes that hold it see the new value
         kept = dst.get("s")._non_tensordict["data"] is shared
         assert kept == (source == "source")
-        dst.update_(TensorDict(s=5 if source == 7 else "later"))
-        assert dst["s"] != source
+        later = 5 if source == 7 else "later"
+        dst.update_(TensorDict(s=NonTensorData(later)))
+        assert dst["s"] == later
         assert src["s"] == source
 
     def test_memmap_shared_list_set_itself(self, tmp_path):

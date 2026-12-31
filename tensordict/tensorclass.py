@@ -6526,13 +6526,14 @@ def _in_own_storage(self, non_tensor: dict[str, Any]) -> dict[str, Any]:
         non_tensor["_metadata"] = {**metadata, "_share_non_tensor": shares}
     if "data" in non_tensor:
         value = _from_shared_nontensor(non_tensor["data"])
-        if shares:
+        was_shared = value is not non_tensor["data"]
+        # A plain value that a shared entry can't take stays as it is, and the
+        # write that follows in the parent raises
+        if shares and (was_shared or td._is_memmap):
             if _holds_unchanged(own["data"], value):
                 _update_shared_nontensor(own["data"], value)
                 value = own["data"]
-            elif value is not non_tensor["data"]:
-                # a value from shared memory. A plain one stays as it is: the
-                # write that follows raises
+            elif was_shared:
                 value = _share_memory_nontensor(value, manager=_mp_manager())
         non_tensor["data"] = value
     return non_tensor
@@ -10146,14 +10147,22 @@ def _shared_nontensor_value(nontensor, val):
 
 def _holds_unchanged(nontensor, val) -> bool:
     """Whether :func:`_update_shared_nontensor` writes ``val`` into ``nontensor`` without an error, a cut or a conversion."""
-    if (
-        type(_from_shared_nontensor(nontensor)) is not type(val)
-        or _shared_nontensor_value(nontensor, val) is NO_DEFAULT
-    ):
-        return False
-    if type(val) is str:
-        return "\0" not in val and len(val.encode("utf-8")) <= len(nontensor)
-    return type(val) is not int or -(2**63) <= val < 2**63
+    cls = type(val)
+    if cls is str:
+        return (
+            isinstance(nontensor, multiprocessing.sharedctypes.SynchronizedString)
+            and "\0" not in val
+            and len(val.encode("utf-8")) <= len(nontensor)
+        )
+    if cls is list:
+        return isinstance(nontensor, multiprocessing.managers.ListProxy)
+    if cls is dict:
+        return isinstance(nontensor, multiprocessing.managers.DictProxy)
+    return (
+        isinstance(nontensor, multiprocessing.sharedctypes.Synchronized)
+        and type(nontensor.value) is cls
+        and (cls is not int or -(2**63) <= val < 2**63)
+    )
 
 
 def _stored_non_tensor(dest, source, break_on_memmap: bool | None = None):
