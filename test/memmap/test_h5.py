@@ -3989,6 +3989,30 @@ class TestH5Serialization:
         assert (stored["a"] == torch.arange(3.0)).all()
         stored.close()
 
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize("value", [0, torch.tensor(0.0)], ids=["int", "0-d"])
+    def test_h5_view_setitem_number_reads_rows_only(
+        self, tmp_path, monkeypatch, value, nested
+    ):
+        # a write into a view must not read the whole arrays of the file, to
+        # look for strings for instance
+        td = TensorDict(
+            a=torch.ones(4, 2), i=torch.ones(4, dtype=torch.int64), batch_size=[4]
+        )
+        if nested:
+            td = TensorDict(n=td, b=torch.ones(4), batch_size=[4])
+        h5td = PersistentTensorDict.from_dict(td, filename=tmp_path / "file.h5")
+
+        def read_full(node):
+            raise AssertionError("the whole array was read")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(h5td._backend, "read_full", read_full)
+            h5td._get_sub_tensordict(slice(0, 2))[0] = value
+        for _, stored in h5td.to_tensordict().items(True, True):
+            assert (stored[0] == 0).all()
+            assert (stored[1:] == 1).all()
+
     @pytest.mark.parametrize("mode", ["w", "x", "a"])
     def test_unpickle_after_file_removed(self, tmp_path, mode):
         # #3606: pins that unpickling creates a file that was removed: the
