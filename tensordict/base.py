@@ -3519,12 +3519,10 @@ def _set_at_each_key(td: TensorDictBase, value: Any, index: IndexType) -> None:
     Containers whose ``_set_at_str_takes_index_read`` is ``False`` write each
     entry with ``set_at_``.
     """
-    is_number = isinstance(value, _SCALAR_OR_LIST_TYPES)
-    may_skip = (
-        (is_number or not is_compiling())
-        and td._has_non_tensor
-        and _is_numeric(td, value)
-    )
+    may_skip = False
+    if td._has_non_tensor:
+        is_number = isinstance(value, _SCALAR_OR_LIST_TYPES)
+        may_skip = (is_number or not is_compiling()) and _is_numeric(td, value)
     if not type(td)._set_at_str_takes_index_read:
         for key in td.keys():
             if may_skip:
@@ -3667,14 +3665,14 @@ def _is_numeric(td: TensorDictBase, value: Any) -> bool:
     if isinstance(value, (list, tuple, np.ndarray)):
         # a list of strings, for instance, is stored as non-tensor data
         return not is_tensor_collection(td._validate_value(value, check_shape=False))
-    return isinstance(value, (Tensor, complex, np.complexfloating, *_SCALAR_TYPES))
+    return isinstance(value, (Tensor, *_SCALAR_TYPES, complex, np.complexfloating))
 
 
 def _holds_string(entry: Any) -> bool:
     """Whether a row of the non-tensor data ``entry`` holds a ``str`` or ``bytes``."""
-    if isinstance(entry, TensorDictBase):
-        return any(_holds_string(row) for row in entry.tensordicts)
-    return isinstance(entry.data, (str, bytes))
+    if _is_tensorclass(type(entry)):
+        return isinstance(entry.data, (str, bytes))
+    return any(map(_holds_string, entry.tensordicts))
 
 
 def _members_hold_leaf(members: list[TensorDictBase]) -> bool:

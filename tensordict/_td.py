@@ -2041,6 +2041,8 @@ class TensorDict(TensorDictBase):
             validated = True
             if (
                 type(tensor_in) is not Tensor
+                # perf: such as a memory-mapped tensor
+                and not isinstance(tensor_in, Tensor)
                 and isinstance(original, _SCALAR_OR_LIST_TYPES)
                 and not is_tensor_collection(value)
             ):
