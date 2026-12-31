@@ -9399,6 +9399,20 @@ class TestTensorDictParams:
         assert (params["w"] == 1).all()
         assert params["s"] == "old" and params["t"] == "new"
 
+    @pytest.mark.parametrize("src_batch_size", [[], [3, 2]])
+    def test_load_state_dict_non_tensor_keeps_batch_size(self, src_batch_size):
+        # since #4232, a string took the batch size of the state dict, which did
+        # not fit the tensordict that holds it
+        def make(fill, value, batch_size):
+            w = torch.full((3, 2), fill)
+            return TensorDict(n=TensorDict(w=w, s=value, batch_size=batch_size))
+
+        params = TensorDictParams(make(0.0, "old", [3]))
+        params.load_state_dict(make(1.0, "new", src_batch_size).state_dict())
+        assert params["n"].batch_size == params["n"].get("s").batch_size == (3,)
+        assert (params["n"][0]["w"] == 1).all() and params["n"][0]["s"] == "new"
+        assert (params.data == params.data.clone()).all()
+
     def test_load_state_dict_non_tensor_nested_file(self, tmp_path):
         # #3534: parameters that hold an h5 file take the path that cannot
         # write it, so they write nothing at all rather than part of the
