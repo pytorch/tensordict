@@ -2132,26 +2132,6 @@ class TestNonTensorData:
         expected[index] = "z"
         assert td.get("s").tolist() == expected.tolist()
 
-    @pytest.mark.parametrize("holder", ["dense", "memmap", "sub"])
-    @pytest.mark.parametrize("index", [0, slice(0, 2)], ids=["int", "slice"])
-    def test_set_at_dict_of_plain_values(self, index, holder):
-        # since #4271: the values of a dict get the batch size of the index too
-        rows = [f"p{i}" for i in range(3)]
-        n = TensorDict(
-            s=NonTensorStack(*rows), k={"t": NonTensorStack(*rows)}, batch_size=[3]
-        )
-        td = TensorDict(n=n, batch_size=[3])
-        if holder == "sub":
-            td = torch.stack([td, td])._get_sub_tensordict(0)
-        elif holder == "memmap":
-            td.memmap_()
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
-            td.set_at_("n", {"s": "new", "k": {"t": NonTensorData("deep")}}, index)
-        n_rows = 1 if index == 0 else 2
-        assert td.get(("n", "s")).tolist() == ["new"] * n_rows + rows[n_rows:]
-        assert td.get(("n", "k", "t")).tolist() == ["deep"] * n_rows + rows[n_rows:]
-
     @pytest.mark.parametrize("holder", ["memmap", "sub"])
     @pytest.mark.parametrize("in_dict", [False, True])
     def test_set_at_non_tensor_data_that_does_not_fit_raises(self, holder, in_dict):
@@ -2170,19 +2150,39 @@ class TestNonTensorData:
                 td.set_at_(("n", "s"), value, 0)
         assert td.get(("n", "s")).tolist() == ["a", "b", "c"]
 
-    def test_set_at_dict_into_rows_raises(self):
-        # #4271: rows of strings take no dict, and stay as they are
-        td = TensorDict(s=NonTensorStack("a", "b", "c"), batch_size=[3]).memmap_()
-        with pytest.raises(RuntimeError, match="differs from the source batch size"):
-            td.set_at_("s", {"k": "new"}, 0)
-        assert td.get("s").tolist() == ["a", "b", "c"]
+    @pytest.mark.parametrize("holder", ["dense", "memmap", "shared", "sub"])
+    def test_set_at_dict_that_fits_the_index(self, holder):
+        # #4271: only a plain value gets the batch size of the index. A dict
+        # keeps that of the tensordict, which fits entries with more batch dims
+        k = lazy_stack(
+            [
+                lazy_stack([TensorDict(y=torch.zeros(())) for _ in range(3)])
+                for _ in range(3)
+            ]
+        )
+        s = torch.stack([NonTensorData(c, batch_size=[3]) for c in "abc"])
+        td = TensorDict(n=TensorDict(k=k, s=s, batch_size=[3]), batch_size=[3])
+        if holder == "sub":
+            td = torch.stack([td, td])._get_sub_tensordict(0)
+        elif holder == "memmap":
+            td.memmap_()
+        elif holder == "shared":
+            td.share_memory_()
+        td.set_at_("n", {"k": {"y": torch.ones(3)}}, 0)
+        assert td["n", "k", "y"].tolist() == [[1.0] * 3, [0.0] * 3, [0.0] * 3]
+        td.set_at_("n", {"s": "new"}, 0)
+        assert td.get(("n", "s")).tolist() == [["new"] * 3, ["b"] * 3, ["c"] * 3]
 
-    def test_set_at_value_that_expands_to_the_index(self):
-        # #4271: a value whose batch size expands to that of the index keeps it
-        td = TensorDict(s=NonTensorStack("a", "b", "c"), batch_size=[3])
-        view = TensorDict(n=td, batch_size=[3])._get_sub_tensordict(slice(None))
-        view.set_at_("n", {"s": ["x", "y", "z"]}, torch.tensor([[2, 1, 0]]))
-        assert td.get("s").tolist() == ["z", "y", "x"]
+    def test_set_at_dict_with_new_keys(self):
+        # as test_set_at_dict_that_fits_the_index: a new entry keeps its batch
+        # size and its dim names
+        n = TensorDict(x=torch.zeros(3, 2), batch_size=[3])
+        td = TensorDict(n=n, batch_size=[3], names=["time"])
+        td.set_at_("n", {"k": {"y": torch.ones(3)}, "name": "nk"}, 0)
+        assert td["n", "k"].batch_size == (3, 3)
+        assert td["n", "k"].names == ["time", None]
+        assert td["n", "k", "y"][0].tolist() == [1.0] * 3
+        assert td["n"].get("name").tolist() == [["nk"] * 3] * 3
 
     @pytest.mark.parametrize("nested", [False, True])
     @pytest.mark.parametrize("memmap", [False, True])

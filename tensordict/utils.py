@@ -785,7 +785,6 @@ def _set_item(
     validated: bool,
     non_blocking: bool,
     converted: bool = False,
-    original: Any = None,
 ) -> Any:
     # the tensor must be validated
     if not validated:
@@ -835,20 +834,15 @@ def _set_item(
             tensor = NonTensorStack(*tensor.unbind(0), stack_dim=0)
     if (
         converted
-        and (
-            getattr(type(value), "_is_tensorclass", False)
-            or (isinstance(original, dict) and not is_non_tensor(tensor))
-        )
+        and getattr(type(value), "_is_tensorclass", False)
         and not _has_minus_one(tensor.batch_size)
     ):
-        # the caller made value from the plain value ``original``, with the batch
-        # size of the whole tensordict. If it can't expand to the batch size of
-        # the index, make it with that one
+        # the caller made value from a plain value, with the batch size of the
+        # whole tensordict. If it can't expand to the batch size of the index,
+        # make it with that one
         batch_size = _getitem_batch_size(tensor.batch_size, index)
         if not _expands_to(value.batch_size, batch_size):
             value = value.empty(batch_size=batch_size)
-            if isinstance(original, dict):
-                value.update(original)
     tensor[index] = value
     return tensor
 
