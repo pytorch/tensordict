@@ -45,6 +45,7 @@ from tensordict import (
     is_tensor_collection,
     lazy_stack,
     MemoryMappedTensor,
+    MetaData,
     NonTensorData,
     NonTensorStack,
     PersistentTensorDict,
@@ -9286,6 +9287,117 @@ class TestTensorDictParams:
         assert (params["w"] == 1).all() and (params["sub", "v"] == 1).all()
         assert params["sub", "u"] == "old" and params["sub", "t"] == "old"
         assert "zz" not in params["sub"].keys()
+
+    def test_load_state_dict_tensorclass_as_tensordict(self):
+        # since #4232, a state dict that holds a tensorclass with a string field
+        # as a tensordict raised a KeyError. The tensors load, and the field
+        # keeps its string.
+        class Data(TensorClass):
+            x: torch.Tensor
+            s: str
+
+        def make(value, text):
+            data = Data(x=torch.full((3,), value), s=text, batch_size=[3])
+            n = TensorDict(y=torch.full((3,), value), t=text, batch_size=[3])
+            return TensorDictParams(
+                TensorDict(d=data, n=n, batch_size=[3]), no_convert=True
+            )
+
+        params = make(0.0, "old")
+        sd = make(1.0, "new").to_tensordict().state_dict()
+        assert params.load_state_dict(sd) is params
+        assert all((leaf == 1).all() for leaf in params.values(True, True))
+        assert params["d"].s == "old" and params["n", "t"] == "new"
+
+    @pytest.mark.parametrize("assign", [False, True])
+    @pytest.mark.parametrize("strict", [False, True])
+    def test_load_state_dict_tensorclass_as_tensordict_rows(self, strict, assign):
+        # since #4277, the same state dict raised an AttributeError if the field
+        # holds one string per row
+        class Data(TensorClass):
+            x: torch.Tensor
+            s: str
+
+        def make(value, text):
+            data = Data(x=torch.full((2,), value), s=text, batch_size=[2])
+            return TensorDictParams(TensorDict(d=data, batch_size=[2]), no_convert=True)
+
+        params = make(0.0, NonTensorStack("a", "b"))
+        sd = make(1.0, NonTensorStack("c", "d")).to_tensordict().state_dict()
+        params.load_state_dict(sd, strict=strict, assign=assign)
+        assert (params["d"].x == 1).all()
+        assert params["d"].get("s").tolist() == ["a", "b"]
+
+    @pytest.mark.parametrize("entry", [NonTensorData, MetaData, MetaData[str]])
+    @pytest.mark.parametrize("source", ["shared", "unlocked"])
+    def test_load_state_dict_shared_non_tensor(self, source, entry):
+        # since #4232, the parameters took the multiprocessing wrapper of the
+        # string from the state dict of a shared tensordict, and could not be
+        # pickled. MetaData[str] raised a TypeError.
+        def make(value, text):
+            sub = TensorDict(v=torch.full((2,), value), t=entry(text))
+            return TensorDict(w=torch.full((2,), value), s=entry(text), sub=sub)
+
+        params = TensorDictParams(make(0.0, "old"))
+        src = make(1.0, "new").share_memory_()
+        if source == "unlocked":
+            src.unlock_()
+        params.load_state_dict(src.state_dict())
+        for td in (params, pickle.loads(pickle.dumps(params))):
+            assert all((leaf == 1).all() for leaf in td.values(True, True))
+            assert td["s"] == td["sub", "t"] == "new"
+
+    @pytest.mark.parametrize("entry", [NonTensorData, MetaData[str]])
+    def test_load_state_dict_shared_non_tensor_into_shared(self, entry):
+        # an entry of the parameters that is shared keeps taking the shared value
+        # of the state dict, which it can update later. Since #4232, MetaData[str]
+        # raised a TypeError.
+        def make(value, text):
+            sub = TensorDict(v=torch.full((2,), value), t=entry(text))
+            return TensorDict(w=torch.full((2,), value), s=entry(text), sub=sub)
+
+        params, src = TensorDictParams(make(0.0, "old")), make(1.0, "new")
+        params.share_memory_()
+        params.load_state_dict(src.share_memory_().state_dict())
+        assert params["s"] == params["sub", "t"] == "new"
+        params.update_({("sub", "t"): NonTensorData("later")})
+        assert params["sub", "t"] == "later"
+
+    @pytest.mark.parametrize(
+        "value", ["new", "new" * 50, 3, 2.5, True, ["n"], {"n": 1}]
+    )
+    def test_load_state_dict_non_tensor_into_shared(self, value):
+        # since #4232, a load of a value that is not shared, as from a file, into
+        # parameters in shared memory raised after it wrote the tensors
+        def make(fill, value):
+            entry = NonTensorData(value, batch_size=[2])
+            return TensorDict(w=torch.full((2,), fill), s=entry, batch_size=[2])
+
+        old = make(0.0, type(value)())
+        params = TensorDictParams(old, no_convert=True).share_memory_()
+        params.load_state_dict(make(1.0, value).state_dict())
+        assert (params["w"] == 1).all()
+        assert params["s"] == value and type(params["s"]) is type(value)
+        params.update_(make(2.0, type(value)()))
+        assert params["s"] == type(value)()
+
+    @pytest.mark.parametrize(
+        "value",
+        [None, b"n", (1, 2), 2**70, "a\0b", "x\ud800", [lambda: 1], {"f": lambda: 1}],
+        ids=["None", "bytes", "tuple", "big int", "NUL", "surrogate", "list", "dict"],
+    )
+    def test_load_state_dict_unshareable_into_shared(self, value):
+        # since #4232: shared memory can't hold these values as they are. The
+        # tensors load, and the entry keeps its value
+        def make(fill, value):
+            entry = NonTensorData(value)
+            return TensorDict(w=torch.full((2,), fill), s=entry, t=entry.clone())
+
+        params = make(0.0, "old").set_non_tensor("t", "old")
+        params = TensorDictParams(params, no_convert=True).share_memory_()
+        params.load_state_dict(make(1.0, value).set_non_tensor("t", "new").state_dict())
+        assert (params["w"] == 1).all()
+        assert params["s"] == "old" and params["t"] == "new"
 
     def test_load_state_dict_non_tensor_nested_file(self, tmp_path):
         # #3534: parameters that hold an h5 file take the path that cannot

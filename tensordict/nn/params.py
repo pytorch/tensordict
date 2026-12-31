@@ -56,9 +56,15 @@ from tensordict.base import (
 from tensordict.memmap import MemoryMappedTensor
 from tensordict.persistent import PersistentTensorDict
 from tensordict.store import TensorDictStore
+from tensordict.tensorclass import (
+    _from_shared_nontensor,
+    _new_shared_value,
+    _SHARED_VALUE_TYPES,
+)
 from tensordict.utils import (
     _BufferLegacy,
     _erase_cache_first,
+    _is_non_tensor,
     _is_tensorclass,
     _KEY_ERROR,
     _lock_blocked,
@@ -465,6 +471,40 @@ def _flat_keys(td):
             kind = "leaf"
         keys.add((".".join(key), kind))
     return keys
+
+
+def _fit_shared_values(state_dict, metadata, td):
+    # The state dict of shared data holds the multiprocessing wrappers of its
+    # non-tensor values: give the entries of td that are not shared the values.
+    # An entry in shared memory refuses a value that is not: give it one that is,
+    # or else leave it as it is.
+    fitted = None
+    for key, dest in td.items(True, True, is_leaf=_is_leaf_nontensor):
+        if not _is_non_tensor(type(dest)):
+            continue
+        key = ".".join(_unravel_key_to_tuple(key))
+        meta = metadata.get(key)
+        values = meta.get("_non_tensor") if isinstance(meta, dict) else None
+        if not isinstance(values, dict) or "data" not in values:
+            continue
+        value = values["data"]
+        if isinstance(value, _SHARED_VALUE_TYPES) is dest._is_shared:
+            continue
+        if fitted is None:
+            fitted = dict(metadata)
+        if dest._is_shared:
+            value = _new_shared_value(dest, value)
+            if value is NO_DEFAULT:
+                del fitted[key]
+                continue
+        else:
+            value = _from_shared_nontensor(value)
+        fitted[key] = {**meta, "_non_tensor": {**values, "data": value}}
+    if fitted is None:
+        return state_dict
+    state_dict = collections.OrderedDict(state_dict)
+    state_dict._metadata = fitted
+    return state_dict
 
 
 def _reads_copies(td):
@@ -1885,18 +1925,22 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
             # TensorDict.load_state_dict reads it as it is (#3534). Load into a
             # copy without values first, to raise before anything is written,
             # then into a tensordict of the parameters and of the non-tensor
-            # entries themselves (#3540).
+            # entries themselves (#3540). The keys match, so strict has nothing
+            # left to check, but a tensorclass would refuse its own string field
+            # when the state dict holds it as an entry of a tensordict.
             empty = self.data._fast_apply(
                 lambda x: torch.empty_like(x, device="meta"), propagate_lock=True
             )
             cast(TensorDictBase, empty).load_state_dict(
-                state_dict, strict=strict, from_flatten=from_flatten
+                state_dict, strict=False, from_flatten=from_flatten
             )
             data = self._param_td._fast_apply(
                 _data_and_non_tensor, is_leaf=_is_leaf_nontensor, propagate_lock=True
             )
             cast(TensorDictBase, data).load_state_dict(
-                state_dict, strict=strict, from_flatten=from_flatten
+                _fit_shared_values(state_dict, _metadata, data),
+                strict=False,
+                from_flatten=from_flatten,
             )
             return self
 

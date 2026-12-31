@@ -8096,6 +8096,15 @@ class NonTensorDataBase(TensorClass):
         self._tensordict.share_memory_()
         return self
 
+    def _share_loaded_value(self) -> None:
+        """Moves a value that this shared entry took from a state dict to shared memory, if it can hold it."""
+        value = self._non_tensordict["data"]
+        if self._is_memmap or isinstance(value, _SHARED_VALUE_TYPES):
+            return
+        value = _new_shared_value(self, value)
+        if value is not NO_DEFAULT:
+            self._non_tensordict["data"] = value
+
     def _memmap_(
         self,
         *,
@@ -8645,9 +8654,12 @@ class _MetaDataMeta(_TensorClassMeta):
             # A write of None is not checked: a tensorclass clears a field by
             # writing None through these methods. __post_init__ checks it.
             if value is not None and not isinstance(value, item):
-                raise error_type(
-                    f"Expected data of type {type_name}, got {type(value).__name__}"
-                )
+                # The state dict of shared data holds the wrapper of its value
+                value = _from_shared_nontensor(value)
+                if not isinstance(value, item):
+                    raise error_type(
+                        f"Expected data of type {type_name}, got {type(value).__name__}"
+                    )
 
         class TypedMetaData(cls):
             # Define all the classes defined by MetaData
@@ -9998,6 +10010,33 @@ def _share_memory_nontensor(data, manager: multiprocessing.managers.SyncManager 
     return data
 
 
+def _new_shared_value(entry, value):
+    """A new shared object that holds ``value``, for the shared non-tensor ``entry``.
+
+    Not the object that ``entry`` has, which other rows of it can hold. Returns
+    ``NO_DEFAULT`` for a value of another type than that of a ``MetaData[T]``,
+    or one that shared memory does not hold, cuts or converts.
+    """
+    cls = type(value)
+    data_type = getattr(type(entry), "_data_type", None)
+    if (data_type is None or isinstance(value, data_type)) and (
+        cls in (bool, float)
+        or (cls is int and -(2**63) <= value < 2**63)
+        or (cls is str and "\0" not in value)
+        or (
+            cls in (list, dict)
+            # a daemonic process may not start a manager
+            and not (_MP_MANAGER is None and multiprocessing.current_process().daemon)
+        )
+    ):
+        try:
+            return _share_memory_nontensor(value, manager=None)
+        except Exception:
+            # such as a lone surrogate, or a list with a lambda
+            return NO_DEFAULT
+    return NO_DEFAULT
+
+
 def _warn_if_int_wraps(val: int) -> None:
     if not -(2**63) <= val < 2**63:
         warnings.warn(
@@ -10011,6 +10050,13 @@ def _warn_if_int_wraps(val: int) -> None:
 _SHARED_SCALAR_TYPES = (
     multiprocessing.sharedctypes.Synchronized,
     multiprocessing.sharedctypes.SynchronizedString,
+)
+
+# What it stores any value in
+_SHARED_VALUE_TYPES = (
+    *_SHARED_SCALAR_TYPES,
+    multiprocessing.managers.ListProxy,
+    multiprocessing.managers.DictProxy,
 )
 
 
