@@ -1562,6 +1562,17 @@ class TestNonTensorData:
         else:
             assert first == rows[0]
 
+    @pytest.mark.parametrize("last", [4, "d"], ids=["numbers", "string"])
+    def test_setitem_tensor_over_nested_stack(self, last):
+        # #4368: a string anywhere in a stack of stacks keeps the entry
+        stack = torch.stack([NonTensorStack(1, 2), NonTensorStack(3, last)])
+        td = TensorDict(x=torch.ones(2, 2), s=stack, batch_size=[2, 2])
+        td[0] = torch.tensor(0.0)
+        assert td["x"].tolist() == [[0.0, 0.0], [1.0, 1.0]]
+        first = 1 if last == "d" else 0
+        assert td.get("s")[0].tolist() == [first, 2 * first]
+        assert td.get("s")[1].tolist() == [3, last]
+
     @pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
     @pytest.mark.parametrize("lazy", [False, True], ids=["dense", "lazy"])
     @pytest.mark.parametrize(
