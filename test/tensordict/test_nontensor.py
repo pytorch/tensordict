@@ -2870,6 +2870,21 @@ class TestNonTensorData:
         assert td["text"] == "obs text" and source["text"] == "obs text"
         assert td["next", "text"] == "next text"
 
+    def test_apply_own_batch_size_with_rows_then_use(self):
+        # #4298: kept as one string per row, the entry made these raise
+        td = TensorDict(
+            a=torch.ones(3, 4), s=NonTensorStack("x", "y", "z"), batch_size=[3]
+        )
+        for out in (
+            td.apply(lambda x: x[:, -1], batch_size=td.batch_size),
+            td.named_apply(lambda name, x: x[:, -1], batch_size=td.batch_size),
+        ):
+            assert out.mean()["a"] == 1
+            assert (out.sum(0)["a"] == 3).all()
+            other = TensorDict(a=torch.zeros(3), batch_size=[3])
+            assert torch.cat([out, other])["a"].shape == (6,)
+            assert torch.stack([out, other])["a"].shape == (2, 3)
+
     def test_apply_default_missing_node_operands(self):
         # #3605: under a sub-tensordict that the other tensordict lacks, a
         # leaf whose name the parent does not hold is paired with the default,
