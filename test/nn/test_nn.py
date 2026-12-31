@@ -9352,13 +9352,15 @@ class TestTensorDictParams:
             assert all((leaf == 1).all() for leaf in td.values(True, True))
             assert td["s"] == td["sub", "t"] == "new"
 
+    @pytest.mark.parametrize("entry", [NonTensorData, MetaData[str]])
     @pytest.mark.parametrize("dest", ["shared", "memmap"])
-    def test_load_state_dict_shared_non_tensor_into_shared(self, dest):
+    def test_load_state_dict_shared_non_tensor_into_shared(self, dest, entry):
         # an entry of the parameters that is shared or memory-mapped keeps taking
-        # the shared value of the state dict, which it can update later
+        # the shared value of the state dict, which it can update later. Since
+        # #4232, MetaData[str] raised a TypeError.
         def make(value, text):
-            sub = TensorDict(v=torch.full((2,), value), t=text)
-            return TensorDict(w=torch.full((2,), value), s=text, sub=sub)
+            sub = TensorDict(v=torch.full((2,), value), t=entry(text))
+            return TensorDict(w=torch.full((2,), value), s=entry(text), sub=sub)
 
         params, src = TensorDictParams(make(0.0, "old")), make(1.0, "new")
         if dest == "shared":

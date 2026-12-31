@@ -1906,18 +1906,21 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
             # entries themselves (#3540). The keys match, so strict has nothing
             # left to check, but a tensorclass would refuse its own string field
             # when the state dict holds it as an entry of a tensordict.
-            state_dict = _unwrap_shared_values(state_dict, _metadata, self._param_td)
             empty = self.data._fast_apply(
                 lambda x: torch.empty_like(x, device="meta"), propagate_lock=True
             )
             cast(TensorDictBase, empty).load_state_dict(
-                state_dict, strict=False, from_flatten=from_flatten
+                _unwrap_shared_values(state_dict, _metadata, empty),
+                strict=False,
+                from_flatten=from_flatten,
             )
             data = self._param_td._fast_apply(
                 _data_and_non_tensor, is_leaf=_is_leaf_nontensor, propagate_lock=True
             )
             cast(TensorDictBase, data).load_state_dict(
-                state_dict, strict=False, from_flatten=from_flatten
+                _unwrap_shared_values(state_dict, _metadata, data),
+                strict=False,
+                from_flatten=from_flatten,
             )
             return self
 
