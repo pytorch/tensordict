@@ -1993,6 +1993,7 @@ class TensorDict(TensorDictBase):
     ):
         tensor_in = self._get_str(key, NO_DEFAULT)
         converted = False
+        original = None
         if not validated:
             if (
                 isinstance(value, Number)
@@ -2184,7 +2185,13 @@ class TensorDict(TensorDictBase):
 
         # torch reads a tuple inside an index as a list (#3632)
         tensor_out = _set_item(
-            tensor_in, idx, value, validated=validated, non_blocking=non_blocking
+            tensor_in,
+            idx,
+            value,
+            validated=validated,
+            non_blocking=non_blocking,
+            converted=converted,
+            original=original,
         )
         if tensor_in is not tensor_out:
             if self._is_shared or self._is_memmap:
@@ -4044,8 +4051,14 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
 
     def _set_at_str(self, key, value, idx, *, validated, non_blocking: bool):
         tensor_in = self._get_str(key, NO_DEFAULT)
+        converted = False
+        original = None
         if not validated:
             original = value
+            # perf: _set_item writes into a tensor as it is
+            converted = type(tensor_in) is not Tensor and not is_tensor_collection(
+                value
+            )
             value = self._validate_value(
                 _cast_scalar(value, tensor_in),
                 check_shape=False,
@@ -4062,7 +4075,13 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
                 # tensors only, from a tensor
                 value = original
         tensor_out = _set_item(
-            tensor_in, idx, value, validated=validated, non_blocking=non_blocking
+            tensor_in,
+            idx,
+            value,
+            validated=validated,
+            non_blocking=non_blocking,
+            converted=converted,
+            original=original,
         )
         if isinstance(tensor_out, _SubTensorDict) and _has_packed(
             _view_root(tensor_out)

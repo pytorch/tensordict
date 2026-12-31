@@ -3366,9 +3366,9 @@ class LazyStackedTensorDict(TensorDictBase):
             if converted and is_tensorclass(value) and is_non_tensor(value):
                 # the data was converted to a NonTensorData with the batch
                 # size of self: give it the batch size of the index, which
-                # expand cannot reach from there. A sliced ragged dim gets
-                # size 1, which each member expands to its own rows.
-                if ragged:
+                # expand cannot reach from there. A ragged dim gets size 1,
+                # which each member expands to its own rows.
+                if _has_minus_one(batch_size):
                     batch_size = [1 if size == -1 else size for size in batch_size]
                 value = value.empty(batch_size=batch_size)
             elif value.batch_size[: len(batch_size)] != batch_size:
