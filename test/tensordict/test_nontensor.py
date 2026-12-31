@@ -5199,6 +5199,33 @@ class TestNonTensorData:
         assert dst["s"] == later
         assert src["s"] == source
 
+    @pytest.mark.parametrize("source", ["long" * 50, 7, ["b"], {"b": 1}], ids=str)
+    def test_load_state_dict_shared_in_daemon(self, source, monkeypatch):
+        # #4384: a daemonic process cannot start the manager that a shared list
+        # or dict needs, and a string or a number needs none
+        dst = TensorDict(s="dest").share_memory_()
+        sd = TensorDict(s=source).share_memory_().state_dict()
+        monkeypatch.setattr("tensordict.tensorclass._MP_MANAGER", None)
+        monkeypatch.setitem(mp.current_process()._config, "daemon", True)
+        dst.load_state_dict(sd)
+        assert dst["s"] == source
+
+    def test_shared_list_and_dict_read_in_one_request(self, monkeypatch):
+        # #4384: one request for each item took 2 ms for 100 items, and another
+        # process could write in between
+        td = TensorDict(l=NonTensorData([1, 2]), d=NonTensorData({"a": 1}))
+        td.share_memory_()
+        calls = []
+        call = BaseProxy._callmethod
+
+        def count(self, name, *args):
+            calls.append(name)
+            return call(self, name, *args)
+
+        monkeypatch.setattr(BaseProxy, "_callmethod", count)
+        assert (td["l"], td["d"]) == ([1, 2], {"a": 1})
+        assert calls == ["__getitem__", "copy"]
+
     def test_memmap_shared_list_set_itself(self, tmp_path):
         # #4384: the write emptied the list before it read it
         for value in (["a", "b"], {"a": 1}):

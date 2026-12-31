@@ -6534,7 +6534,14 @@ def _in_own_storage(self, non_tensor: dict[str, Any]) -> dict[str, Any]:
                 _update_shared_nontensor(own["data"], value)
                 value = own["data"]
             elif was_shared:
-                value = _share_memory_nontensor(value, manager=_mp_manager())
+                if not isinstance(value, (list, dict)):
+                    value = _share_memory_nontensor(value, manager=None)
+                elif _MP_MANAGER is None and multiprocessing.current_process().daemon:
+                    # this process may not start a manager: take the object of
+                    # the source
+                    value = non_tensor["data"]
+                else:
+                    value = _share_memory_nontensor(value, manager=_mp_manager())
         non_tensor["data"] = value
     return non_tensor
 
@@ -9970,7 +9977,8 @@ def _filled_list(value, shape) -> list:
     return [_filled_list(value, shape[1:]) for _ in range(shape[0])]
 
 
-def _share_memory_nontensor(data, manager: multiprocessing.managers.SyncManager):
+def _share_memory_nontensor(data, manager: multiprocessing.managers.SyncManager | None):
+    # manager is used for a dict and a list only
     # bool is a subclass of int: check it first so that it stays a bool.
     if isinstance(data, bool):
         return mp.Value(ctypes.c_bool, data)
@@ -10021,10 +10029,12 @@ def _from_shared_nontensor(nontensor):
     if isinstance(nontensor, multiprocessing.sharedctypes.SynchronizedString):
         # the bytes up to the first NUL, read under one lock
         return nontensor.value.decode("utf-8")
+    # one request to the manager: list() and dict() make one for each item, and
+    # another process can write in between
     if isinstance(nontensor, multiprocessing.managers.ListProxy):
-        return list(nontensor)
+        return nontensor[:]
     if isinstance(nontensor, multiprocessing.managers.DictProxy):
-        return dict(nontensor)
+        return nontensor.copy()
     return nontensor
 
 
@@ -10075,10 +10085,10 @@ def _holds_shared_value(nontensor, value) -> bool:
 
 def _update_shared_nontensor(nontensor, val):
     if isinstance(nontensor, multiprocessing.managers.ListProxy):
-        # list() and dict() first: val can be nontensor itself
-        nontensor[:] = list(val)
+        # read val first: it can be nontensor itself
+        nontensor[:] = list(_from_shared_nontensor(val))
     elif isinstance(nontensor, multiprocessing.managers.DictProxy):
-        val = dict(val)
+        val = dict(_from_shared_nontensor(val))
         nontensor.clear()
         nontensor.update(val)
     elif isinstance(nontensor, multiprocessing.sharedctypes.Synchronized):
