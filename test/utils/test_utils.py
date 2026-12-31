@@ -499,6 +499,17 @@ def test_make_cache_key():
     )
 
 
+def test_make_cache_key_plain_args():
+    # numbers and strings alone are their own key, in any combination
+    for args in [("a",), (True, True), (1, "a", False), ("a", "b")]:
+        assert _make_cache_key(args, {}) == (args, ())
+    # and an argument of another type is not taken for one
+    tensor = torch.zeros(1)
+    assert _make_cache_key((True, tensor), {}) == ((True, id(tensor)), ())
+    assert _make_cache_key((True, ["a"]), {}) == ((True, ("a",)), ())
+    assert _make_cache_key((True, len), {}) is None
+
+
 def _new_is_leaf(tensors_only):
     # a new function at each call, as a lambda or a closure in user code
     def is_leaf(cls):

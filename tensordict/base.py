@@ -692,22 +692,29 @@ def _mixes_lazy_stacks(td: TensorDictBase, others: tuple) -> bool:
     """
     # a cheap filter first: lazy stacks set _lazy, numbers and tensors do not have it
     lazy = td._lazy
+    tds = []
     for other in others:
         other_lazy = getattr(type(other), "_lazy", None)
-        if other_lazy is None and _is_tensorclass(type(other)):
+        if other_lazy is None:
+            if not _is_tensorclass(type(other)):
+                continue
             # a tensorclass counts as the tensordict it wraps
             other = other._tensordict
             other_lazy = other._lazy
+        if other_lazy and type(other) is type(td):
+            # the most common operand of a lazy stack is another one
+            continue
+        tds.append(other)
         if other_lazy is False and type(other)._wrapped_attr is not None:
             # a TypedTensorDict counts as the tensordict it wraps
             other_lazy = getattr(other, type(other)._wrapped_attr)._lazy
         lazy = lazy or other_lazy
-    if not lazy:
+    if not lazy or not tds:
         return False
     from tensordict._lazy import LazyStackedTensorDict
 
     is_stack = isinstance(td, LazyStackedTensorDict)
-    for other in map(_unwrap_tensorclass, others):
+    for other in map(_unwrap_tensorclass, tds):
         if not isinstance(other, TensorDictBase):
             continue
         if not is_stack and type(other)._wrapped_attr is not None:
@@ -746,11 +753,10 @@ def _match_stack_dims(
         paths = _stack_paths(td, keys)
     else:
         # a locked td lists its keys once: the paths belong to that list
-        cache = cache["_stack_paths"]
-        listed, paths = cache.get(0, (None, None))
-        if listed is not keys:
-            paths = _stack_paths(td, keys)
-            cache[0] = keys, paths
+        held = cache.get("_stack_paths")
+        if held is None or held[0] is not keys:
+            held = cache["_stack_paths"] = keys, _stack_paths(td, keys)
+        paths = held[1]
     if paths:
         # torch 2.11 cannot compile a comparison of a tensor with a string
         strict = isinstance(default, str) and default == "ignore"
@@ -3445,6 +3451,54 @@ def _is_nested_tuple_of_numbers(value: tuple) -> bool:
     )
 
 
+def _may_hold(td: Any, tensor: Tensor) -> bool:
+    """Whether ``tensor`` itself is an entry of ``td``: ``True`` too if ``td`` holds anything that this does not read."""
+    td = _unwrap_params(td)
+    if _is_packed(type(td)):
+        td = _unwrap_params(td.rows)
+    if type(td) is not _TENSORDICT_TYPE:
+        return True
+    for value in td._tensordict.values():
+        if type(value) is Tensor:
+            if value is tensor:
+                return True
+        # a memory-mapped tensor is never the mask, which is an exact Tensor
+        elif not isinstance(value, MemoryMappedTensor) and _may_hold(value, tensor):
+            return True
+    return False
+
+
+def _index_to_write_at(td: Any, index: Tensor) -> Tensor:
+    """``index``, or a copy if it can share memory with an entry of ``td``, as in ``td[td["done"]] = 0``.
+
+    A write goes entry by entry: an index that is an entry would change before
+    the entries after it are written (#4368). It is not copied if nothing else
+    can reach its memory and it is no entry itself. This reads counts and flags
+    on the host, not the data: far cheaper than a copy on a GPU.
+    Compiled code cannot read them, and uses the index as it is.
+    """
+    if type(index) is Tensor:
+        try:
+            storage = index.untyped_storage()
+            if (
+                # one tensor and this wrapper use the storage
+                torch._C._storage_Use_Count(storage._cdata) == 2
+                # no DLPack, no NumPy, no file, no shared memory (which every
+                # CUDA storage says it is)
+                and index._use_count() == 1
+                and storage.resizable()
+                and (not storage.is_shared() or index.is_cuda)
+                # which autograd cannot save
+                and not index.is_inference()
+                and not _may_hold(td, index)
+            ):
+                return index
+        except (RuntimeError, AttributeError):
+            # no storage (sparse, vmap), or a torch without these private calls
+            pass
+    return index.clone()
+
+
 def _set_at_each_key(td: TensorDictBase, value: Any, index: IndexType) -> None:
     """Writes ``value`` at ``index`` of every entry of ``td``: the write step of ``td[index] = value``.
 
@@ -6008,6 +6062,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             # Index with (list,), as __getitem__ does: torch reads a bare nested
             # list, and _SubTensorDict any bare list, as per-dim indices
             index = (index,)
+        elif isinstance(index, Tensor) and not is_compiling():
+            index = _index_to_write_at(self, index)
 
         # perf: the class first, as isinstance() with an abstract class looks in
         # a cache that all threads share
@@ -10015,6 +10071,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             keys_to_update = _narrow_update_keys(input_dict_or_td, keys_to_update)
         if isinstance(input_dict_or_td, dict):
             input_dict_or_td = _flatten_nested_dicts(input_dict_or_td)
+        if isinstance(idx, Tensor) and not is_compiling():
+            idx = _index_to_write_at(self, idx)
         for key, value in input_dict_or_td.items():
             firstkey, *nextkeys = _unravel_key_to_tuple(key)
             if keys_to_update:
@@ -13891,6 +13949,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     [0., 0., 0., 0.],
                     [0., 0., 0., 0.]])
         """
+        if isinstance(mask, Tensor) and not is_compiling():
+            mask = _index_to_write_at(self, mask)
         self._masked_fill_(mask, value)
         return self
 
@@ -13898,7 +13958,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
     def _masked_fill_(self, mask: Tensor, value: float | bool) -> Self:
         """Writes ``value`` into each tensor leaf where ``mask`` is True.
 
-        Called by :meth:`masked_fill_`, which returns ``self`` afterwards.
+        Called by :meth:`masked_fill_`, which copies a ``mask`` that can be one
+        of the leaves, and returns ``self`` afterwards.
         ``mask`` is aligned with the leading dims of each leaf
         (:func:`~tensordict.utils.expand_as_right`). The base implementation
         fills the leaves in place and must return ``self``; through
@@ -13910,7 +13971,11 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         expanded = {}
         for item in self.values():
             mask_expand = _expand_as_right_by_shape(expanded, mask, item)
-            item.masked_fill_(mask_expand, value)
+            if type(item) is _TENSORDICT_TYPE:
+                # the mask is checked; a subclass may override masked_fill_
+                item._masked_fill_(mask_expand, value)
+            else:
+                item.masked_fill_(mask_expand, value)
         return self
 
     def masked_fill(self, mask: Tensor, value: float | bool) -> Self:

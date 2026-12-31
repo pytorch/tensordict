@@ -301,7 +301,8 @@ def _propagate_lock_dense(td, lock_parents_weakrefs):
     ``_propagate_lock``, in the order of the entries and with the same list
     of parent weakrefs.
     """
-    td._erase_late_cache()
+    if td._cache is not None or td._cache_views:
+        td._erase_late_cache()
     td._is_locked = True
     td_dict = td.__dict__
     if lock_parents_weakrefs is None:
@@ -309,12 +310,10 @@ def _propagate_lock_dense(td, lock_parents_weakrefs):
     else:
         # Extend one list in place: of two threads that lock two parents of
         # td, each keeps the parents that the other adds
-        existing = td_dict.get("__lock_parents_weakrefs")
+        existing = td_dict.setdefault("__lock_parents_weakrefs", [])
         if existing is None:
-            existing = td_dict.setdefault("__lock_parents_weakrefs", [])
-            if existing is None:
-                # a None stored by an unpickled state, as the getter reads it
-                existing = td_dict["__lock_parents_weakrefs"] = []
+            # a None stored by an unpickled state, as the getter reads it
+            existing = td_dict["__lock_parents_weakrefs"] = []
         if existing:
             lock_parents_weakrefs = [
                 ref
@@ -324,7 +323,7 @@ def _propagate_lock_dense(td, lock_parents_weakrefs):
         existing += lock_parents_weakrefs
         lock_parents_weakrefs = lock_parents_weakrefs + [weakref.ref(td)]
     entries = td._tensordict
-    td_dict["_locked_schema"] = _LockedSchema(keys=tuple(entries))
+    td_dict["_locked_schema"] = _LockedSchema(tuple(entries))
     for value in entries.values():
         cls = type(value)
         if cls is TensorDict:
@@ -1675,7 +1674,11 @@ class TensorDict(TensorDictBase):
         batch_dims = len(batch_size)
         device = self._device
         if type(source) is TensorDict:
-            if batch_size[: source.batch_dims] == source.batch_size[:batch_dims]:
+            if (
+                # first, as a slice of a torch.Size costs more than the comparison
+                batch_size == source._batch_size
+                or batch_size[: source.batch_dims] == source.batch_size[:batch_dims]
+            ):
                 source = source._tensordict
         if type(source) is dict:
             # Validate before writing so a fallback preserves the general
