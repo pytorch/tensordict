@@ -5329,10 +5329,11 @@ def test_locked_file_locks_groups_read_later(tmp_path, opener, batch_size, hold)
                 PersistentTensorDict(filename=path, mode="r+", batch_size=batch_size)
             )
     file = root = files[0]
+    held = lambda td: td
     if hold == "td":
-        root = TensorDict(f=file)
+        root, held = TensorDict(f=file), operator.itemgetter("f")
     elif hold == "lazy":
-        root = lazy_stack(files)
+        root, held = lazy_stack(files), lambda td: td.tensordicts[0]
     root.lock_()
     if hold == "pickle":
         root = file = pickle.loads(pickle.dumps(file))
@@ -5352,7 +5353,7 @@ def test_locked_file_locks_groups_read_later(tmp_path, opener, batch_size, hold)
         root.detach()
         group.set_("x", torch.ones(*batch_size, 2))
         assert (group["x"] == 1).all()
-        for value in (file, file.detach()):
+        for value in (file, file.detach(), held(root.detach())):
             assert (value[key]["x"] == 1).all()
     # unlock_() reaches the groups that were read while the file was locked
     group = file["a", "b", "c"]
