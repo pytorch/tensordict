@@ -3223,6 +3223,10 @@ class TestLazyStackedTensorDict:
             return lazy_stack(list(td.unbind(0))) if lazy else td
 
         self_td, others = make(lazy_self), [make(lazy_first), make(not lazy_first)]
+        if op.endswith("_"):
+            # An entry that only the dense operand has is ignored, but one per
+            # member that it lacks raises
+            others[lazy_first]["extra"] = torch.ones(2)
         expected = getattr(self_td.to_tensordict(), op)(
             *[other.to_tensordict() for other in others]
         )
