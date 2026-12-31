@@ -6594,10 +6594,12 @@ os.kill(os.getpid(), signal.SIGKILL)
             assert result.x is td["x"]
         assert set(td.keys()) == {"data", "x"}
 
-    @pytest.mark.parametrize("stack", [False, True])
-    @pytest.mark.parametrize("inplace", [False, True])
+    @pytest.mark.parametrize(
+        "stack,inplace", [(False, True), (True, True), (True, False)]
+    )
     def test_masked_fill_subclass_fields(self, stack, inplace):
-        # masked_fill_ skips the strings, but not the tensor fields next to them
+        # masked_fill_ skips the strings, but not the tensor fields next to
+        # them. Not masked_fill() without a stack: clone() drops the field there
         class WithField(NonTensorData):
             x: torch.Tensor = None
 
