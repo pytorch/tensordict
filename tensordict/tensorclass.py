@@ -9142,65 +9142,6 @@ class NonTensorStack(LazyStackedTensorDict):
         # TensorDict, silently dropping the data.
         return self
 
-    # Override: with a batch_size, LazyStackedTensorDict._apply_nest fills a
-    # TensorDict from the tensor leaves, and a NonTensorStack has none. At its
-    # own batch size it takes the route without batch_size, which keeps its
-    # values (#3618). Not with others (that route unbinds them), in place,
-    # with out, under vmap (the members are not vmapped), with dim names, or
-    # with names to set (torch 2.11 cannot set them on the stack in compiled
-    # code). The signature is spelled out: forwarding **kwargs costs a
-    # microsecond on every apply. device and names default to NO_DEFAULT, so
-    # they are typed Any.
-    # keep in sync with LazyStackedTensorDict._apply_nest
-    def _apply_nest(
-        self,
-        fn: Callable,
-        *others: T,
-        batch_size: Sequence[int] | None = None,
-        device: Any = NO_DEFAULT,
-        names: Any = NO_DEFAULT,
-        inplace: bool = False,
-        checked: bool = False,
-        call_on_nested: bool = False,
-        default: Any = NO_DEFAULT,
-        named: bool = False,
-        nested_keys: bool = False,
-        prefix: tuple = (),
-        filter_empty: bool | None = None,
-        is_leaf: Callable | None = None,
-        out: TensorDictBase | None = None,
-        call_on_unbatched: bool = False,
-        **constructor_kwargs,
-    ) -> Self | None:
-        if (
-            batch_size is not None
-            and not (others or inplace or self._is_vmapped)
-            and out is None
-            and (names is None or names is NO_DEFAULT)
-            and torch.Size(batch_size) == self.batch_size
-            and all(name is None for name in self.names)
-        ):
-            batch_size, names = None, NO_DEFAULT
-        return super()._apply_nest(
-            fn,
-            *others,
-            batch_size=batch_size,
-            device=device,
-            names=names,
-            inplace=inplace,
-            checked=checked,
-            call_on_nested=call_on_nested,
-            default=default,
-            named=named,
-            nested_keys=nested_keys,
-            prefix=prefix,
-            filter_empty=filter_empty,
-            is_leaf=is_leaf,
-            out=out,
-            call_on_unbatched=call_on_unbatched,
-            **constructor_kwargs,
-        )
-
     # The shape operations of TensorDictBase build their result from the
     # tensor leaves, and a stack of non-tensor entries has none: the result
     # would be an empty TensorDict. The hooks below move the entries instead:
@@ -9787,7 +9728,8 @@ class NonTensorStack(LazyStackedTensorDict):
                     if (
                         value is data
                         or value == data
-                        or (exactly and _exactly_equal(value, data))
+                        # only NaN differs from itself
+                        or (exactly and value != value and _exactly_equal(value, data))
                     ):
                         continue
                     return False
@@ -9810,13 +9752,17 @@ class NonTensorStack(LazyStackedTensorDict):
         # Whether a write of these rows leaves the NonTensorData ``entry`` as it is:
         # each row equals its value, it has no elements, or the rows are the items
         # of the list that it holds (a dict's list of strings becomes a stack)
-        data = entry.data
-        if self._holds_only(data, entry, exactly=True) or 0 in entry.batch_size:
-            return True
-        if type(data) is not list:
+        try:
+            data = entry.data
+            if self._holds_only(data, entry, exactly=True) or 0 in entry.batch_size:
+                return True
+            if type(data) is not list:
+                return False
+            rows = self.tolist()
+            return _check_equal(rows, data) or _exactly_equal(rows, data)
+        except Exception:
+            # values that can't be compared, such as meta tensors
             return False
-        rows = self.tolist()
-        return _check_equal(rows, data) or _exactly_equal(rows, data)
 
 
 _register_tensor_class(NonTensorStack)

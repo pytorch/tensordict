@@ -5080,7 +5080,22 @@ def _warn_update_skipped(skipped: list) -> None:
     """Warns that ``update_`` skipped the non-tensor entries under the keys ``skipped``."""
     warnings.warn(
         f"update_() skipped the non-tensor entries {skipped} of the source: "
-        "the destination cannot store their values in place.",
+        "the shared or memory-mapped destination cannot store their values.",
+        UserWarning,
+        stacklevel=_user_stacklevel(),
+    )
+
+
+def _warn_update_kept(keys: list) -> None:
+    """Warns that ``update_`` kept the one value of the non-tensor entries under ``keys``, for which the source has one value per row."""
+    # each member of a lazy stack lists its entries
+    keys = list(dict.fromkeys(keys))
+    warnings.warn(
+        f"update_() skipped the non-tensor entries {keys} of the source: the "
+        "destination holds one value for the whole batch, and update_() does not "
+        "replace it with one value per row. To do so, call td.set(key, value) on an "
+        "unlocked tensordict, or write all entries with td[:] = source (not on a "
+        "lazy stack, a file, or a shared or memory-mapped tensordict).",
         UserWarning,
         stacklevel=_user_stacklevel(),
     )
@@ -9366,17 +9381,15 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         shared buffer cannot store (for example ``None``, or an int where a
         string is shared) is skipped, with a :class:`UserWarning` that names
         its key.
-        A :class:`~tensordict.NonTensorStack` of the input writes its rows
-        into a :class:`~tensordict.NonTensorData` entry, as
-        ``td[:] = input_dict_or_td`` does (since TensorDict 0.17). Rows that
-        all equal the value of the entry, or that are the items of a list that
-        it holds, leave it as it is. Where the entry cannot take other rows in
-        place, such as a :class:`~tensordict.MetaData`, an entry of a file, or
-        an entry with another number of batch dims than the rows, it is skipped
-        with that warning. If the input has no tensor entry in common with the
-        tensordict, such rows raise an error.
-        Compiled code does not write such rows: the entry keeps its old value,
-        without a warning.
+        A :class:`~tensordict.NonTensorData` entry, which holds one value for
+        the whole batch, keeps its value where the input has a
+        :class:`~tensordict.NonTensorStack`, which holds one value per row. Since
+        TensorDict 0.17, a :class:`UserWarning` names such entries, unless the
+        rows all equal the value or are the items of a list that it holds.
+        To store the rows, call ``td.set(key, value)`` or write
+        ``td[:] = input_dict_or_td`` (not on a file). With ``keys_to_update``, or
+        if the input has no tensor entry in common with the tensordict, such
+        rows raise an error. Compiled code does not warn.
 
         Args:
             input_dict_or_td (TensorDictBase or dict, optional): the entries to
@@ -9688,7 +9701,9 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                 vals, other_val, finish = plan
                 _copy_leaves(vals, other_val, non_blocking)
                 if finish is not None:
-                    finish()
+                    kept = finish()
+                    if kept:
+                        _warn_update_kept(kept)
                 return self
             if self._reads_return_copies:
                 if _has_lazy_stack(input_dict_or_td):
@@ -9757,14 +9772,15 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
 
     def _update_plan(
         self, input_dict_or_td: TensorDictBase, *, non_blocking: bool
-    ) -> tuple[list[Tensor], list[Tensor], Callable[[], None] | None] | None:
+    ) -> tuple[list[Tensor], list[Tensor], Callable[[], list | None] | None] | None:
         """Pairs the tensor leaves that the fast route of :meth:`_update_` copies, and writes nothing.
 
         Returns ``(dests, sources, finish)``: the update copies each tensor of
         ``sources`` into the leaf of ``self`` at the same position in
         ``dests``, then calls ``finish`` unless it is ``None``. ``finish``
-        writes the leaves back where ``self`` reads copies, and copies the
-        non-tensor leaves. Returns ``None`` where no tensor leaf of
+        writes the leaves back where ``self`` reads copies, copies the
+        non-tensor leaves, and returns the keys of those that keep their value,
+        for ``_warn_update_kept``. Returns ``None`` where no tensor leaf of
         ``input_dict_or_td``, a tensor collection, matches one of ``self``,
         and raises ``_NestedReadsCopies`` as ``_items_list`` does. A lazy
         stack overrides it with the plans of its members, which it checks
@@ -9933,27 +9949,23 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
 
             # _items_list leaves out the non-tensor leaves: copy them here.
             # Like the tensor leaves, keys missing in self are skipped.
-            # A NonTensorStack goes into a NonTensorData as td[:] = value
-            # writes it, one value per row (#3501).
+            # A NonTensorData keeps its one value where the source has one per
+            # row, with a warning (#3501).
             skipped = []
+            kept = []
 
             def inplace_update(name, source, dest):
                 if not (_is_non_tensor(type(source)) and _is_non_tensor(type(dest))):
                     return
                 if isinstance(source, NonTensorStack):
                     if not isinstance(dest, NonTensorStack):
-                        if is_compiling():
-                            # a comparison would break the graph, or compile
-                            # again for each new string
-                            return
-                        try:
-                            if source._changes_nothing_in(dest):
-                                # nothing to write, whatever the shape of the
-                                # rows and the storage of the entry
-                                return
-                        except Exception:
-                            # values that can't be compared: write the rows
-                            pass
+                        # a NonTensorStack in its place would make td.mean()
+                        # raise and torch.compile compile again for each new
+                        # string (#4374). Compiled code does not even compare:
+                        # that breaks the graph, or compiles again too
+                        if not is_compiling() and not source._changes_nothing_in(dest):
+                            kept.append(name)
+                        return
                     if (
                         source.batch_size != dest.batch_size
                         and source.batch_dims == dest.batch_dims
@@ -9965,57 +9977,33 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                             source = source.expand(dest.batch_size)
                         except RuntimeError:
                             pass
-                    if not isinstance(dest, NonTensorStack):
-                        from tensordict import NonTensorData
-
-                        if (
-                            type(dest) is not NonTensorData
-                            or dest._is_shared
-                            or dest._is_memmap
-                            or source.batch_size != dest.batch_size
-                        ):
-                            # a MetaData keeps its class and its type check
-                            skipped.append(name)
-                            return
-                        parent: Any = self
-                        *path, key = _unravel_key_to_tuple(name)
-                        for part in path:
-                            while _is_tensorclass(type(parent)):
-                                parent = parent._tensordict
-                            if type(parent) is not _TENSORDICT_TYPE:
-                                break
-                            parent = parent._tensordict[part]
-                        while _is_tensorclass(type(parent)):
-                            parent = parent._tensordict
-                        if type(parent) is not _TENSORDICT_TYPE:
-                            # a member of a nested lazy stack, or a file
-                            skipped.append(name)
-                            return
-                        parent._set_at_str(
-                            key,
-                            source,
-                            slice(None),
-                            validated=True,
-                            non_blocking=non_blocking,
-                        )
-                        return
                 source = _stored_value(source, dest)
                 if source is None:
                     skipped.append(name)
                 else:
                     dest.copy_(source, non_blocking=non_blocking)
 
-            input_dict_or_td._apply_nest(
-                inplace_update,
-                self,
-                nested_keys=True,
-                default=None,
-                filter_empty=True,
-                named=True,
-                is_leaf=_is_leaf_written,
-            )
+            if (
+                not is_compiling()
+                and type(self) is type(input_dict_or_td) is _TENSORDICT_TYPE
+                and not any(map(_is_nested_td, input_dict_or_td._tensordict.values()))
+            ):
+                # perf: no walk where nothing is nested
+                for name, source in input_dict_or_td._tensordict.items():
+                    inplace_update(name, source, self._tensordict.get(name))
+            else:
+                input_dict_or_td._apply_nest(
+                    inplace_update,
+                    self,
+                    nested_keys=True,
+                    default=None,
+                    filter_empty=True,
+                    named=True,
+                    is_leaf=_is_leaf_written,
+                )
             if skipped:
                 _warn_update_skipped(skipped)
+            return kept
 
         return vals, other_val, finish
 
