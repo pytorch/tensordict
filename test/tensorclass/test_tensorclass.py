@@ -3934,7 +3934,7 @@ class TestTensorClass:
             # an instance's values are deep-copied: nothing changes in 0.17
             from_dataclass(Cfg())
             TensorDict.from_dataclass(Cfg(), as_tensorclass=True)
-        # Silent() keeps b as a Python value (#1199), and no default warns
+        # Silent() casts b to a 0-d tensor, and no default warns
         assert messages(record) == []
 
     @pytest.mark.parametrize("pre_dataclass", [False, True])
