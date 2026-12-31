@@ -752,6 +752,15 @@ def _needs_lazy_stack(items, dim) -> bool:
     )
 
 
+def _payload(item, empty):
+    """The value of the non-tensor ``item``, ``item`` itself if its rows differ, and ``empty`` if it has no rows."""
+    try:
+        return getattr(item, "data", item)
+    except IndexError:
+        # the .data of a NonTensorStack reads its first row
+        return item if item.batch_size.numel() else empty
+
+
 def _warn_lost_data(items, is_tc: bool, check_leaves: bool) -> None:
     """Warn if a stack of the class of the first item cannot give back the data of all items.
 
@@ -777,7 +786,7 @@ def _warn_lost_data(items, is_tc: bool, check_leaves: bool) -> None:
         lost = False
         for item in items:
             if item._lazy and (
-                getattr(item, "data", item) is not None
+                _payload(item, None) is not None
                 if _pass_through(item)
                 else _members_hold_leaf([item])
             ):
@@ -786,7 +795,7 @@ def _warn_lost_data(items, is_tc: bool, check_leaves: bool) -> None:
     if not lost:
         return
     # a stack of different non-tensor data has no .data
-    values = [getattr(i, "data", i) if _pass_through(i) else i for i in items]
+    values = [_payload(i, i) if _pass_through(i) else i for i in items]
     names = dict.fromkeys(type(value).__name__ for value in values)
     warnings.warn(
         "maybe_dense_stack() loses data here, because the items have different "
