@@ -5356,7 +5356,7 @@ class TestNonTensorData:
         # #4384: a daemonic process cannot start the manager that a shared list
         # or dict needs, and a string or a number needs none
         dst = TensorDict(s="dest").share_memory_()
-        sd = TensorDict(s=source).share_memory_().state_dict()
+        sd = TensorDict(s=NonTensorData(source)).share_memory_().state_dict()
         # tensordict.tensorclass is the decorator, not the module
         module = sys.modules["tensordict.tensorclass"]
         monkeypatch.setattr(module, "_MP_MANAGER", None)
