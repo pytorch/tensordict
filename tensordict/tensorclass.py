@@ -6534,14 +6534,16 @@ def _in_own_storage(self, non_tensor: dict[str, Any]) -> dict[str, Any]:
                 _update_shared_nontensor(own["data"], value)
                 value = own["data"]
             elif was_shared:
-                if not isinstance(value, (list, dict)):
-                    value = _share_memory_nontensor(value, manager=None)
-                elif _MP_MANAGER is None and multiprocessing.current_process().daemon:
+                if (
+                    isinstance(value, (list, dict))
+                    and _MP_MANAGER is None
+                    and multiprocessing.current_process().daemon
+                ):
                     # this process may not start a manager: take the object of
                     # the source
                     value = non_tensor["data"]
                 else:
-                    value = _share_memory_nontensor(value, manager=_mp_manager())
+                    value = _share_memory_nontensor(value, manager=None)
         non_tensor["data"] = value
     return non_tensor
 
@@ -9981,7 +9983,7 @@ def _filled_list(value, shape) -> list:
 
 
 def _share_memory_nontensor(data, manager: multiprocessing.managers.SyncManager | None):
-    # manager is used for a dict and a list only
+    # a dict and a list need the manager: with None, that of this process
     # bool is a subclass of int: check it first so that it stays a bool.
     if isinstance(data, bool):
         return mp.Value(ctypes.c_bool, data)
@@ -9991,7 +9993,7 @@ def _share_memory_nontensor(data, manager: multiprocessing.managers.SyncManager 
     if isinstance(data, float):
         return mp.Value(ctypes.c_double, data)
     if isinstance(data, dict):
-        result = manager.dict()
+        result = (manager or _mp_manager()).dict()
         result.update(data)
         return result
     if isinstance(data, str):
@@ -10000,7 +10002,7 @@ def _share_memory_nontensor(data, manager: multiprocessing.managers.SyncManager 
         result[: len(data)] = data
         return result
     if isinstance(data, list):
-        result = manager.list()
+        result = (manager or _mp_manager()).list()
         result.extend(data)
         return result
     # bytes also end up here: a c_char array would be read back as a str.
