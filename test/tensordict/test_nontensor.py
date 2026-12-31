@@ -6807,6 +6807,26 @@ os.kill(os.getpid(), signal.SIGKILL)
         stack = lazy_stack([TensorDict(data=s, x=torch.ones(3)) for s in "ab"])
         assert (torch.vmap(func)(stack) == 2).all()
 
+    @pytest.mark.parametrize("batch_size", [[0], [2, 0]])
+    @pytest.mark.parametrize("rows_first", [False, True])
+    def test_maybe_dense_stack_without_rows(self, batch_size, rows_first):
+        # a NonTensorStack without rows has no first row to read, and no data
+        rows = NonTensorStack()
+        if len(batch_size) == 2:
+            rows = NonTensorStack(rows, NonTensorStack())
+        assert list(rows.batch_size) == batch_size
+        items = [
+            TensorDict(s=TensorDict(batch_size=batch_size), batch_size=batch_size),
+            TensorDict(s=rows, batch_size=batch_size),
+        ]
+        if rows_first:
+            items.reverse()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            stack = LazyStackedTensorDict.maybe_dense_stack(items)
+        assert list(stack.batch_size) == [2, *batch_size]
+        assert "s" in stack.keys()
+
     @pytest.mark.parametrize("nested", [False, True])
     @pytest.mark.parametrize(
         "read",
