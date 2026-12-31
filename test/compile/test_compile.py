@@ -1999,6 +1999,48 @@ def test_compiled_update_non_tensor_rows_new_strings(lazy, cls, equal):
         assert td.get("s").tolist() == [old, old]
 
 
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize(
+    "op", ["setitem_number", "setitem_row", "update_at_", "masked_fill_"]
+)
+def test_compiled_write_uses_the_mask_as_it_is(op, nested):
+    # #4368: eager code copies some masks. In compiled code, a copy breaks
+    # td[mask] = other[mask], and the positions in the mask would make
+    # reduce-overhead record a CUDA graph for each number of True elements
+    def write(td, other, mask):
+        if op == "setitem_number":
+            td[mask] = 0
+        elif op == "setitem_row":
+            td[mask] = other[0]
+        elif op == "update_at_":
+            td.update_at_(other[0], mask)
+        else:
+            td.masked_fill_(mask, 0)
+        return td
+
+    def make():
+        td = TensorDict(
+            done=torch.arange(6) % 3 == 0, obs=torch.arange(6.0), batch_size=[6]
+        )
+        if nested:
+            td["next"] = td.clone()
+        return td
+
+    nodes = []
+
+    def backend(gm, example_inputs):
+        nodes.extend(gm.graph.nodes)
+        return gm
+
+    mask = torch.arange(6) % 2 == 0
+    write_c = torch.compile(write, fullgraph=True, backend=backend)
+    assert (write_c(make(), make(), mask) == write(make(), make(), mask)).all()
+    assert not [node for node in nodes if node.target == "clone"]
+    writes = [node for node in nodes if node.target is operator.setitem]
+    assert len(writes) == (0 if op == "masked_fill_" else 4 if nested else 2)
+    assert all(node.args[1].op == "placeholder" for node in writes)
+
+
 @pytest.mark.parametrize("cls", [NonTensorData, MetaData])
 @pytest.mark.parametrize("write", ["setitem", "update_at_"])
 def test_compiled_setitem_non_tensor_rows_new_ints(write, cls):
@@ -2257,47 +2299,6 @@ class TestTD:
         expected = fn(td, mask)
         assert result.batch_size == expected.batch_size
         assert (result == expected).all()
-
-    @pytest.mark.parametrize("nested", [False, True])
-    @pytest.mark.parametrize(
-        "op", ["setitem_number", "setitem_row", "update_at_", "masked_fill_"]
-    )
-    def test_td_write_rows_fresh_mask_is_used_as_is(self, mode, op, nested):
-        # #4368: eager code copies some masks. In compiled code, a copy breaks
-        # td[mask] = other[mask], and the positions in the mask would make
-        # reduce-overhead record a CUDA graph for each number of True elements
-        def write(td, other, mask):
-            if op == "setitem_number":
-                td[mask] = 0
-            elif op == "setitem_row":
-                td[mask] = other[0]
-            elif op == "update_at_":
-                td.update_at_(other[0], mask)
-            else:
-                td.masked_fill_(mask, 0)
-            return td
-
-        def make():
-            td = TensorDict(
-                done=torch.arange(6) % 3 == 0, obs=torch.arange(6.0), batch_size=[6]
-            )
-            if nested:
-                td["next"] = td.clone()
-            return td
-
-        nodes = []
-
-        def backend(gm, example_inputs):
-            nodes.extend(gm.graph.nodes)
-            return gm
-
-        mask = torch.arange(6) % 2 == 0
-        write_c = torch.compile(write, fullgraph=True, backend=backend)
-        assert (write_c(make(), make(), mask) == write(make(), make(), mask)).all()
-        assert not [node for node in nodes if node.target == "clone"]
-        writes = [node for node in nodes if node.target is operator.setitem]
-        assert len(writes) == (0 if op == "masked_fill_" else 4 if nested else 2)
-        assert all(node.args[1].op == "placeholder" for node in writes)
 
     @pytest.mark.parametrize("dynamic", [False, True])
     @pytest.mark.parametrize("stack_dim", [0, 1])
