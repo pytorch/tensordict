@@ -1163,6 +1163,13 @@ class _Serialization:
                 if dest is None:
                     dest = self.empty()
                 dest.load_state_dict(item, assign=assign, strict=strict)
+                if (
+                    dest._is_shared
+                    and _is_non_tensor(type(dest))
+                    and _is_tensorclass(type(dest))
+                ):
+                    # set() refuses a value that is not shared
+                    dest._share_loaded_value()
                 self.set(
                     key,
                     dest,

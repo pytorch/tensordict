@@ -56,10 +56,15 @@ from tensordict.base import (
 from tensordict.memmap import MemoryMappedTensor
 from tensordict.persistent import PersistentTensorDict
 from tensordict.store import TensorDictStore
-from tensordict.tensorclass import _from_shared_nontensor, _SHARED_VALUE_TYPES
+from tensordict.tensorclass import (
+    _from_shared_nontensor,
+    _new_shared_value,
+    _SHARED_VALUE_TYPES,
+)
 from tensordict.utils import (
     _BufferLegacy,
     _erase_cache_first,
+    _is_non_tensor,
     _is_tensorclass,
     _KEY_ERROR,
     _lock_blocked,
@@ -468,26 +473,37 @@ def _flat_keys(td):
     return keys
 
 
-def _unwrap_shared_values(state_dict, metadata, td):
+def _fit_shared_values(state_dict, metadata, td):
     # The state dict of shared data holds the multiprocessing wrappers of its
     # non-tensor values: give the entries of td that are not shared the values.
-    shared = {
-        key
-        for key, meta in metadata.items()
-        if isinstance(meta, dict)
-        and isinstance((meta.get("_non_tensor") or {}).get("data"), _SHARED_VALUE_TYPES)
-    }
-    if not shared:
-        return state_dict
-    metadata = dict(metadata)
+    # An entry in shared memory refuses a value that is not: give it one that is,
+    # or else leave it as it is.
+    fitted = None
     for key, dest in td.items(True, True, is_leaf=_is_leaf_nontensor):
+        if not _is_non_tensor(type(dest)):
+            continue
         key = ".".join(_unravel_key_to_tuple(key))
-        if key in shared and not dest._is_shared:
-            values = dict(metadata[key]["_non_tensor"])
-            values["data"] = _from_shared_nontensor(values["data"])
-            metadata[key] = {**metadata[key], "_non_tensor": values}
+        meta = metadata.get(key)
+        values = meta.get("_non_tensor") if isinstance(meta, dict) else None
+        if not isinstance(values, dict) or "data" not in values:
+            continue
+        value = values["data"]
+        if isinstance(value, _SHARED_VALUE_TYPES) is dest._is_shared:
+            continue
+        if fitted is None:
+            fitted = dict(metadata)
+        if dest._is_shared:
+            value = _new_shared_value(dest, value)
+            if value is NO_DEFAULT:
+                del fitted[key]
+                continue
+        else:
+            value = _from_shared_nontensor(value)
+        fitted[key] = {**meta, "_non_tensor": {**values, "data": value}}
+    if fitted is None:
+        return state_dict
     state_dict = collections.OrderedDict(state_dict)
-    state_dict._metadata = metadata
+    state_dict._metadata = fitted
     return state_dict
 
 
@@ -1922,7 +1938,7 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
                 _data_and_non_tensor, is_leaf=_is_leaf_nontensor, propagate_lock=True
             )
             cast(TensorDictBase, data).load_state_dict(
-                _unwrap_shared_values(state_dict, _metadata, data),
+                _fit_shared_values(state_dict, _metadata, data),
                 strict=False,
                 from_flatten=from_flatten,
             )

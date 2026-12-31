@@ -9363,6 +9363,38 @@ class TestTensorDictParams:
         params.update_({("sub", "t"): NonTensorData("later")})
         assert params["sub", "t"] == "later"
 
+    @pytest.mark.parametrize(
+        "value", ["new", "new" * 50, 3, 2.5, True, ["n"], {"n": 1}]
+    )
+    def test_load_state_dict_non_tensor_into_shared(self, value):
+        # since #4232, a load of a value that is not shared, as from a file, into
+        # parameters in shared memory raised after it wrote the tensors
+        def make(fill, value):
+            entry = NonTensorData(value, batch_size=[2])
+            return TensorDict(w=torch.full((2,), fill), s=entry, batch_size=[2])
+
+        old = make(0.0, type(value)())
+        params = TensorDictParams(old, no_convert=True).share_memory_()
+        params.load_state_dict(make(1.0, value).state_dict())
+        assert (params["w"] == 1).all()
+        assert params["s"] == value and type(params["s"]) is type(value)
+        params.update_(make(2.0, type(value)()))
+        assert params["s"] == type(value)()
+
+    @pytest.mark.parametrize("value", [None, b"n", (1, 2), 2**70, "a\0b"], ids=repr)
+    def test_load_state_dict_unshareable_into_shared(self, value):
+        # since #4232: shared memory can't hold these values as they are. The
+        # tensors load, and the entry keeps its value
+        def make(fill, value):
+            entry = NonTensorData(value)
+            return TensorDict(w=torch.full((2,), fill), s=entry, t=entry.clone())
+
+        params = make(0.0, "old").set_non_tensor("t", "old")
+        params = TensorDictParams(params, no_convert=True).share_memory_()
+        params.load_state_dict(make(1.0, value).set_non_tensor("t", "new").state_dict())
+        assert (params["w"] == 1).all()
+        assert params["s"] == "old" and params["t"] == "new"
+
     def test_load_state_dict_non_tensor_nested_file(self, tmp_path):
         # #3534: parameters that hold an h5 file take the path that cannot
         # write it, so they write nothing at all rather than part of the

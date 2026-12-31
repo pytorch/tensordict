@@ -11903,6 +11903,26 @@ print("done")
         for member, slot in zip(dst.get("s").tensordicts, slots):
             assert member._non_tensordict["data"] is slot
 
+    def test_load_state_dict_copy_of_shared_into_shared(self):
+        # since #4067, a copy of a shared tensordict holds a plain string: its
+        # state dict raised after the tensors were written
+        src = TensorDict(a=torch.ones(2), s="new").share_memory_().to_tensordict()
+        dst = TensorDict(a=torch.zeros(2), s="old").share_memory_()
+        dst.load_state_dict(src.state_dict())
+        assert dst["s"] == "new" and (dst["a"] == 1).all()
+        # the rows of an entry hold one shared object: each gets its own
+        entry = NonTensorData("old", batch_size=[2])
+        td = TensorDict(s=entry, batch_size=[2]).share_memory_()
+        rows = [td[0], td[1]]
+        for row, value in zip(rows, "ab"):
+            row.load_state_dict(TensorDict(s=value).state_dict())
+        assert [row["s"] for row in rows] == ["a", "b"]
+        # a value that shared memory cuts or converts still raises
+        for value in ("a\0b", 2**70, None, b"b"):
+            sd = TensorDict(a=torch.ones(2), s=NonTensorData(value)).state_dict()
+            with pytest.raises(RuntimeError, match="Failed to update 's'"):
+                dst.load_state_dict(sd)
+
     @pytest.mark.parametrize("dest", ["dense", "memmap"])
     def test_load_state_dict_shared_non_tensor_field(self, dest):
         # since #3985, the type check of a MetaData[T] field refused the wrapper
