@@ -6594,6 +6594,33 @@ os.kill(os.getpid(), signal.SIGKILL)
             assert result.x is td["x"]
         assert set(td.keys()) == {"data", "x"}
 
+    @pytest.mark.parametrize("stack", [False, True])
+    @pytest.mark.parametrize("inplace", [False, True])
+    def test_masked_fill_subclass_fields(self, stack, inplace):
+        # masked_fill_ skips the strings, but not the tensor fields next to them
+        class WithField(NonTensorData):
+            x: torch.Tensor = None
+
+        def make(batch_size):
+            source = TensorDict(
+                data="a", x=torch.ones(*batch_size, 2), batch_size=batch_size
+            )
+            return WithField.from_tensordict(source)
+
+        entry = NonTensorStack(*[make([]) for _ in range(3)]) if stack else make([3])
+        td = TensorDict(
+            a=torch.ones(3), s=entry, t=NonTensorStack("a", "b", "c"), batch_size=[3]
+        )
+        mask = torch.tensor([True, False, True])
+        result = td.masked_fill_(mask, 0) if inplace else td.masked_fill(mask, 0)
+        assert (result is td) == inplace
+        filled = [0.0, 1.0, 0.0]
+        assert result["a"].tolist() == filled
+        assert result.get("t").tolist() == ["a", "b", "c"]
+        rows = result.get("s").unbind(0)
+        assert [row.x.tolist() for row in rows] == [[value] * 2 for value in filled]
+        assert [row.data for row in rows] == ["a"] * 3
+
     def test_from_tensordict_subclass_ragged_field(self):
         # #4192: a field of uneven shape doesn't stop the read of the value
         class WithField(NonTensorData):

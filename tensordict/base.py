@@ -3719,6 +3719,24 @@ def _non_tensor_rows(td: Any, key: str, read: bool) -> list[Any] | None:
     return rows
 
 
+def _has_nothing_to_fill(entry: Any) -> bool:
+    """Whether ``entry`` is non-tensor data without a tensor that ``masked_fill_`` writes into.
+
+    A subclass of ``NonTensorData`` can have fields that hold tensors.
+    """
+    cls = type(entry)
+    if not _is_non_tensor(cls):
+        return False
+    from tensordict.tensorclass import MetaData, NonTensorData
+
+    if _is_tensorclass(cls):
+        return cls is NonTensorData or cls is MetaData
+    # perf: the rows of a NonTensorStack are mostly of one class
+    return set(map(type, entry.tensordicts)) <= {NonTensorData, MetaData} or all(
+        _has_nothing_to_fill(row) for row in entry.tensordicts
+    )
+
+
 def _holds_string(rows: Iterable[Any]) -> bool:
     """Whether one of ``rows``, the values or entries of non-tensor data, holds a ``str`` or ``bytes``."""
     # perf: the value of a row is read directly, unless shared memory wraps it,
@@ -14055,7 +14073,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             if type(item) is _TENSORDICT_TYPE:
                 # the mask is checked; a subclass may override masked_fill_
                 item._masked_fill_(mask_expand, value)
-            elif not _is_non_tensor(type(item)):
+            elif is_compiling() or not _has_nothing_to_fill(item):
+                # is_compiling() first: compiled code gets no new guard
                 item.masked_fill_(mask_expand, value)
         return self
 
