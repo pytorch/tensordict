@@ -111,6 +111,9 @@ TensorDict 0.17). This resets the tensor entries of some rows, for example:
     >>> td["x"], td.get("name").tolist()
     (tensor([0., 1., 0.]), ['a', 'b', 'c'])
 
+A tensor, as in ``td[index] = torch.tensor(0)``, is also written into the
+non-tensor entries, except those that hold a string in any row.
+
 Read a non-tensor entry
 ~~~~~~~~~~~~~~~~~~~~~~~
 

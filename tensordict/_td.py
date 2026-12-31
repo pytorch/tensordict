@@ -474,7 +474,7 @@ class TensorDict(TensorDictBase):
     """
 
     _td_dim_names = None
-    _set_at_each_key_skips_non_tensor = True
+    _set_at_str_takes_index_read = True
 
     def __init__(
         self,
@@ -2009,7 +2009,7 @@ class TensorDict(TensorDictBase):
                         if is_tensorclass(tensor_in)
                         else tensor_in
                     )
-                    if type(nested)._set_at_each_key_skips_non_tensor:
+                    if type(nested)._set_at_str_takes_index_read:
                         _set_at_each_key(nested, value, idx)
                         return self
                 tensor_in[idx] = value
@@ -2043,17 +2043,17 @@ class TensorDict(TensorDictBase):
                 type(tensor_in) is not Tensor
                 and isinstance(original, _SCALAR_OR_LIST_TYPES)
                 and not is_tensor_collection(value)
-                # shared and memmap containers refuse the write below
-                and not (self._is_shared or self._is_memmap)
             ):
                 if getattr(type(tensor_in), "_is_non_tensor", False):
-                    # so is a list of numbers, which only the cast tells from
-                    # a list of strings
-                    from tensordict.tensorclass import NonTensorData
+                    # shared and memmap containers refuse the write below
+                    if not (self._is_shared or self._is_memmap):
+                        # so is a list of numbers, which only the cast tells
+                        # from a list of strings
+                        from tensordict.tensorclass import NonTensorData
 
-                    value = self._validate_value(
-                        NonTensorData(data=original), check_shape=False
-                    )
+                        value = self._validate_value(
+                            NonTensorData(data=original), check_shape=False
+                        )
                 elif is_tensor_collection(tensor_in) and tensor_in._has_non_tensor:
                     # as td[index] = value does, which leaves the non-tensor
                     # entries unchanged
@@ -3803,11 +3803,7 @@ _NO_PACKED_MEMBERS = (
 
 
 class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
-    """A TensorDict that only sees an index of the stored tensors.
-
-    ``sub[index] = number`` writes the number into the non-tensor entries
-    too, where a :class:`~tensordict.TensorDict` leaves them unchanged.
-    """
+    """A TensorDict that only sees an index of the stored tensors."""
 
     _lazy = True
     _masking_on_dense_copy = True
@@ -4047,12 +4043,21 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
     def _set_at_str(self, key, value, idx, *, validated, non_blocking: bool):
         tensor_in = self._get_str(key, NO_DEFAULT)
         if not validated:
+            original = value
             value = self._validate_value(
                 _cast_scalar(value, tensor_in),
                 check_shape=False,
                 non_blocking=non_blocking,
             )
             validated = True
+            if (
+                isinstance(original, _SCALAR_OR_LIST_TYPES)
+                and isinstance(tensor_in, _SubTensorDict)
+                and not is_tensor_collection(value)
+            ):
+                # a nested tensordict tells a number, which it writes into its
+                # tensors only, from a tensor
+                value = original
         tensor_out = _set_item(
             tensor_in, idx, value, validated=validated, non_blocking=non_blocking
         )

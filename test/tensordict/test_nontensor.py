@@ -46,6 +46,7 @@ from tensordict import (
     TensorClass,
     tensorclass,
     TensorDict,
+    TensorDictParams,
     UnbatchedTensor,
 )
 from tensordict.tensorclass import (
@@ -1418,6 +1419,148 @@ class TestNonTensorData:
         assert td[0]["n", "s"] == "v"
         if nested == "tensordict":
             assert td.get(("n", "t")).tolist() == ["a", "b", "c"]
+
+    @pytest.mark.parametrize(
+        "kind",
+        [
+            "dense",
+            "locked",
+            "shared",
+            "memmap",
+            "load_memmap",
+            "sub",
+            "sub_memmap",
+            "lazy",
+            "lazy_memmap",
+            "tensorclass",
+            "tensorclass_memmap",
+            "params",
+            "consolidated",
+        ],
+    )
+    @pytest.mark.parametrize("text", ["row", "batch"])
+    @pytest.mark.parametrize(
+        "value",
+        [0, [0], np.bool_(False), torch.tensor(0), torch.zeros(1), np.array(0), (0.0,)],
+        ids=["int", "list", "np-bool", "0-d", "1-d", "array", "tuple"],
+    )
+    def test_setitem_number_keeps_strings(self, value, text, kind, tmp_path):
+        # #4368: td[td["done"]] = 0 wrote tensor(0) over the strings of a
+        # memory-mapped tensordict, and a 0-d tensor over those of any other
+        @tensorclass
+        class Rows:
+            obs: torch.Tensor
+            done: torch.Tensor
+            text: str
+
+        if kind.startswith("tensorclass") and isinstance(
+            value, (list, tuple, np.bool_, np.ndarray)
+        ):
+            pytest.skip("a tensorclass takes numbers and tensors only")
+        if kind == "shared" and text == "row":
+            pytest.skip("shares one string in memory without a manager process")
+        if kind == "params" and text == "row":
+            pytest.skip("TensorDictParams takes no lazy stack")
+        strings = ["a", "b", "c", "d"] if text == "row" else ["a"] * 4
+
+        def entries():
+            return {
+                "obs": torch.ones(4, 2),
+                "done": torch.tensor([True, False, True, False]),
+                "text": NonTensorStack(*strings)
+                if text == "row"
+                else NonTensorData("a", batch_size=[4]),
+            }
+
+        def make(path):
+            td = source = TensorDict(entries(), batch_size=[4])
+            if kind.startswith("tensorclass"):
+                td = source = Rows(**entries(), batch_size=[4])
+            elif kind.startswith("lazy"):
+                td = source = lazy_stack([row.clone() for row in td.unbind(0)])
+            elif kind == "locked":
+                td.lock_()
+            elif kind == "shared":
+                td.share_memory_()
+            elif kind == "params":
+                td = TensorDictParams(td, no_convert=True)
+            elif kind == "consolidated":
+                td = source = td.consolidate()
+            if kind.endswith("memmap"):
+                source.memmap_(path)
+            if kind == "load_memmap":
+                td = source = TensorDict.load_memmap(path)
+            elif kind.startswith("sub"):
+                td = source._get_sub_tensordict(slice(0, 3))
+            return td, source
+
+        for name in ("entry", "mask", "slice"):
+            path = tmp_path / name
+            td, source = make(path)
+            done = td.get("done")
+            index = {"entry": done, "mask": done.clone(), "slice": slice(0, 3, 2)}[name]
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                td[index] = value
+            results = [source]
+            if kind.endswith("memmap"):
+                # the strings in the files are not touched either
+                results.append(type(source).load_memmap(path))
+            for result in results:
+                assert result.get("obs")[:, 0].tolist() == [0.0, 1.0, 0.0, 1.0]
+                assert not result.get("done").any()
+                assert result.to_tensordict().get("text").tolist() == strings
+
+    @pytest.mark.parametrize("kind", ["dense", "memmap", "sub", "lazy", "lazy_memmap"])
+    @pytest.mark.parametrize("value", [0, [0]], ids=["int", "list"])
+    def test_setitem_number_keeps_nested_non_tensor(self, value, kind):
+        # #4368: a number or a list of numbers is written into the tensors
+        # only, at any depth, also where the rows hold numbers
+        td = TensorDict(
+            n=TensorDict(
+                x=torch.ones(3), s=NonTensorStack("a", "b", "c"), batch_size=[3]
+            ),
+            m=TensorDict(i=NonTensorStack(1, 2, 3), y=torch.ones(3), batch_size=[3]),
+            batch_size=[3],
+        )
+        if kind.startswith("lazy"):
+            td = lazy_stack(list(td.unbind(0)))
+        if kind.endswith("memmap"):
+            td.memmap_()
+        view = td._get_sub_tensordict(slice(0, 3)) if kind == "sub" else td
+        view[torch.tensor([True, False, True])] = value
+        assert td["n", "x"].tolist() == td["m", "y"].tolist() == [0.0, 1.0, 0.0]
+        assert td.get(("n", "s")).tolist() == ["a", "b", "c"]
+        assert td.get(("m", "i")).tolist() == [1, 2, 3]
+
+    @pytest.mark.parametrize("kind", ["dense", "sub", "lazy"])
+    @pytest.mark.parametrize(
+        "rows,written",
+        [
+            ([1, 2, 3], True),
+            ([torch.ones(1), torch.ones(2), torch.ones(3)], True),
+            ([None, {"k": 1}, 2.5], True),
+            (["a", "b", "c"], False),
+            ([None, 2, "c"], False),
+            ([b"a", b"b", b"c"], False),
+        ],
+        ids=["int", "tensor", "object", "str", "mixed", "bytes"],
+    )
+    def test_setitem_tensor_over_non_tensor(self, rows, written, kind):
+        # #4368: a tensor replaces the numbers, tensors and objects of the
+        # selected rows, and leaves an entry that holds a string as it is
+        td = TensorDict(x=torch.ones(3), s=NonTensorStack(*rows), batch_size=[3])
+        if kind == "lazy":
+            td = lazy_stack(list(td.unbind(0)))
+        view = td._get_sub_tensordict(slice(0, 3)) if kind == "sub" else td
+        view[0] = torch.tensor(0.0)
+        assert td["x"].tolist() == [0.0, 1.0, 1.0]
+        first, *rest = td.get("s").tolist()
+        assert all(a is b or a == b for a, b in zip(rest, rows[1:]))
+        if written:
+            assert isinstance(first, torch.Tensor) and first.shape == () and first == 0
+        else:
+            assert first == rows[0]
 
     @pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
     @pytest.mark.parametrize("lazy", [False, True], ids=["dense", "lazy"])

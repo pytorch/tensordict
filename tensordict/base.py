@@ -3462,8 +3462,13 @@ def _may_hold(td: Any, tensor: Tensor) -> bool:
         if type(value) is Tensor:
             if value is tensor:
                 return True
-        # a memory-mapped tensor is never the mask, which is an exact Tensor
-        elif not isinstance(value, MemoryMappedTensor) and _may_hold(value, tensor):
+        # a memory-mapped tensor is never the mask, which is an exact Tensor. A
+        # write replaces the values of non-tensor data, never their memory
+        elif (
+            not isinstance(value, MemoryMappedTensor)
+            and not _is_non_tensor(type(value))
+            and _may_hold(value, tensor)
+        ):
             return True
     return False
 
@@ -3506,23 +3511,28 @@ def _set_at_each_key(td: TensorDictBase, value: Any, index: IndexType) -> None:
     ``__setitem__`` (no Ellipsis left; ``None`` may remain). A tensor entry
     casts the value to its dtype, and a nested tensordict writes it into each
     of its entries. A list of numbers or a number leaves the non-tensor
-    entries unchanged, where any other value is written into them too. The
-    choice depends on the type of ``value`` and the types of the entries,
-    never on tensor data.
+    entries unchanged (#2522), and a tensor those with a string in any row,
+    where any other value is written into them too. The choice depends on
+    types, never on tensor data. Compiled code writes a tensor over strings
+    too: to look at them, it would compile again for each new one.
 
-    A shared or memmap container raises for a number and a non-tensor entry.
-    Containers whose ``_set_at_each_key_skips_non_tensor`` is ``False`` write
-    each entry with ``set_at_``.
+    Containers whose ``_set_at_str_takes_index_read`` is ``False`` write each
+    entry with ``set_at_``.
     """
-    if not type(td)._set_at_each_key_skips_non_tensor:
-        for key in td.keys():
-            td.set_at_(key, value, index)
-        return
-    skip_non_tensor = (
-        isinstance(value, _SCALAR_OR_LIST_TYPES)
+    is_number = isinstance(value, _SCALAR_OR_LIST_TYPES)
+    may_skip = (
+        (is_number or not is_compiling())
         and td._has_non_tensor
         and _is_numeric(td, value)
     )
+    if not type(td)._set_at_str_takes_index_read:
+        for key in td.keys():
+            if may_skip:
+                entry = td._get_str(key, NO_DEFAULT)
+                if _is_non_tensor(type(entry)) and (is_number or _holds_string(entry)):
+                    continue
+            td.set_at_(key, value, index)
+        return
     if not isinstance(index, (int, slice, Tensor)):
         # a lazy stack passes the index on as it is
         index = _entry_index(index)
@@ -3542,7 +3552,11 @@ def _set_at_each_key(td: TensorDictBase, value: Any, index: IndexType) -> None:
                     cast = casts[leaf.dtype] = _cast_scalar(value, leaf)
                 leaf[index] = cast
                 continue
-        if skip_non_tensor and _is_non_tensor(td.entry_class(key)):
+        if (
+            may_skip
+            and _is_non_tensor(td.entry_class(key))
+            and (is_number or _holds_string(td._get_str(key, NO_DEFAULT)))
+        ):
             continue
         td._set_at_str(
             key, value, index, validated=False, non_blocking=False, index_read=True
@@ -3649,14 +3663,18 @@ def _filter_empty(td: TensorDictBase) -> bool:
 
 
 def _is_numeric(td: TensorDictBase, value: Any) -> bool:
-    """Whether the list or number ``value`` becomes a tensor in ``td``, which is not shared nor a memmap."""
-    if td._is_shared or td._is_memmap:
-        # these refuse to write a number into a non-tensor entry
-        return False
-    if isinstance(value, list):
+    """Whether ``value`` is a number, a tensor, or a list, tuple or array that becomes a tensor in ``td``."""
+    if isinstance(value, (list, tuple, np.ndarray)):
         # a list of strings, for instance, is stored as non-tensor data
         return not is_tensor_collection(td._validate_value(value, check_shape=False))
-    return True
+    return isinstance(value, (Tensor, complex, np.complexfloating, *_SCALAR_TYPES))
+
+
+def _holds_string(entry: Any) -> bool:
+    """Whether a row of the non-tensor data ``entry`` holds a ``str`` or ``bytes``."""
+    if isinstance(entry, TensorDictBase):
+        return any(_holds_string(row) for row in entry.tensordicts)
+    return isinstance(entry.data, (str, bytes))
 
 
 def _members_hold_leaf(members: list[TensorDictBase]) -> bool:
@@ -5578,9 +5596,9 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
     _is_locked: bool = False
     _is_shared: bool = False
     _is_memmap: bool = False
-    # whether td[index] = value leaves the non-tensor entries unchanged for a
-    # number or a list of numbers (gh-2522)
-    _set_at_each_key_skips_non_tensor: bool = False
+    # whether _set_at_str takes the keyword index_read, with which
+    # td[index] = value writes its entries
+    _set_at_str_takes_index_read: bool = False
     _cache: dict | None = None
     _is_non_tensor: bool = False
     _memmap_prefix = None
@@ -5951,8 +5969,11 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
 
         A number or a list of numbers written at an index, as in
         ``td[mask] = 0``, goes into every tensor entry, and leaves the
-        non-tensor entries unchanged (since TensorDict 0.17). To write it into
-        a non-tensor entry, use :meth:`set_at_`.
+        non-tensor entries unchanged (since TensorDict 0.17). A tensor goes
+        into the non-tensor entries too, except those that hold a string (a
+        ``str`` or ``bytes``) in any row, which stay unchanged as a whole.
+        Compiled code writes a tensor over the strings too. To write a value
+        into one non-tensor entry, use :meth:`set_at_`.
 
         On a dense :class:`~tensordict.TensorDict`, when ``td[index] = src``
         brings a new non-tensor key, a :class:`~tensordict.NonTensorData`
