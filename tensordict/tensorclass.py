@@ -479,7 +479,6 @@ _FALLBACK_METHOD_FROM_TD = [
     "_repeat",
     "_select",  # TODO: must be specialized
     "_set_at_tuple",
-    "_set_tuple",
     "_to_module",
     "abs",
     "abs_",
@@ -1935,6 +1934,8 @@ def _tensorclass(
         cls.set_at_ = _set_at_
     if not hasattr(cls, "_set_str"):
         cls._set_str = _set_str
+    if not hasattr(cls, "_set_tuple"):
+        cls._set_tuple = _set_tuple
     if not hasattr(cls, "_set_at_str"):
         cls._set_at_str = _set_at_str
     if not hasattr(cls, "del_") and "del_" not in expected_keys:
@@ -3029,6 +3030,38 @@ def _warn_scalar_field(cls: type, key: str, value: Any) -> None:
         FutureWarning,
         stacklevel=_user_stacklevel(),
     )
+
+
+def _tensor_over_non_tensor(td, key: str, value: Any, non_blocking: bool) -> Any:
+    """``value``, a number, as a 0-d tensor if the entry ``key`` of ``td`` is a ``NonTensorData``.
+
+    ``td`` would keep the number as non-tensor data, which ``update_``,
+    ``torch.stack`` and state dicts do not mix with the 0-d tensor that a new
+    instance holds.
+    """
+    dest = td._get_str(key, None)
+    if is_non_tensor(dest) and is_tensorclass(dest):
+        return td._validate_value(value, non_blocking=non_blocking, key=key)
+    return value
+
+
+def _number_over_non_tensor(self, key: Any, value: Any, non_blocking=False) -> Any:
+    """``value``, or the 0-d tensor that ``setattr`` stores if it is a number written over the ``NonTensorData`` of a scalar field."""
+    cls = type(self)
+    td = self._tensordict
+    if (
+        type(value) is Tensor
+        or key not in cls._scalar_fields
+        or not isinstance(value, _td_base._SCALAR_TYPES)
+        or cls._nocast
+        or cls._autocast
+        or td.batch_dims
+    ):
+        return value
+    result = _tensor_over_non_tensor(td, key, value, non_blocking)
+    if result is not value and not is_dynamo_compiling():
+        _warn_scalar_field(cls, key, value)
+    return result
 
 
 def _set_tensorclass_type_hints(cls: type, type_hints: dict[str, Any]) -> None:
@@ -4491,6 +4524,27 @@ def _wrap_td_method(
 
             wrapped_func.__doc__ = doc
             return wrapped_func
+        if funcname == "replace":
+            td_replace = wrapped_func
+
+            def wrapped_func(self, *args, **kwargs):
+                scalar_fields = type(self)._scalar_fields
+                if scalar_fields:
+                    if args and isinstance(args[0], dict):
+                        entries = {
+                            k: _number_over_non_tensor(self, k, v)
+                            for k, v in args[0].items()
+                        }
+                        args = (entries, *args[1:])
+                    for key in kwargs:
+                        if key in scalar_fields:
+                            kwargs[key] = _number_over_non_tensor(
+                                self, key, kwargs[key]
+                            )
+                return td_replace(self, *args, **kwargs)
+
+            wrapped_func.__doc__ = doc
+            return wrapped_func
         if funcname not in _FIELD_KEY_ARGUMENT:
             wrapped_func.__doc__ = doc
             return wrapped_func
@@ -5781,20 +5835,25 @@ def _set(
             if (
                 scalar_types is not None
                 and not self_is_non_tensor
-                and isinstance(value, scalar_types)
+                and issubclass(value_type, (int, float))
             ):
+                number = value
                 if self._tensordict.batch_dims:
                     # A 0-d tensor would not fit the batch size and raise:
                     # keep the Python value, as all batch sizes will from 0.18.
                     # A write in place still raises the batch-size mismatch.
-                    if not inplace:
+                    if not inplace and isinstance(number, scalar_types):
                         return set_tensor(non_tensor=True)
-                elif not is_dynamo_compiling():
-                    dest = self._tensordict._get_str(key, None)
-                    # over a NonTensorData entry, the number stays non-tensor data
-                    if inplace or not (is_non_tensor(dest) and is_tensorclass(dest)):
-                        _warn_scalar_field(cls, key, value)
-            return set_tensor()
+                else:
+                    if not inplace:
+                        value = _tensor_over_non_tensor(
+                            self._tensordict, key, number, non_blocking
+                        )
+                    if (
+                        value is not number or isinstance(number, scalar_types)
+                    ) and not is_dynamo_compiling():
+                        _warn_scalar_field(cls, key, number)
+            return set_tensor(value=value)
         elif issubclass(value_type, list):
             # set() will take care of casting to non tensor
             non_tensor = False
@@ -5893,6 +5952,29 @@ def _set_str(
         validated=validated,
         ignore_lock=ignore_lock,
         non_blocking=non_blocking,
+    )
+    return self
+
+
+def _set_tuple(
+    self,
+    key: tuple[str, ...],
+    value: Any,
+    *,
+    inplace: bool,
+    validated: bool,
+    non_blocking: bool = False,
+):
+    # BEST_ATTEMPT_INPLACE has no truth value
+    if (
+        inplace is False
+        and not validated
+        and len(key) == 1
+        and not self._tensordict.is_locked
+    ):
+        value = _number_over_non_tensor(self, key[0], value, non_blocking)
+    self._tensordict._set_tuple(
+        key, value, inplace=inplace, validated=validated, non_blocking=non_blocking
     )
     return self
 

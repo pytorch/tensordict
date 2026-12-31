@@ -12509,6 +12509,124 @@ class TestDeprecations:
             check(lambda: c.update_({"n": 2}), 2)
             assert c._tensordict.get("n") is entry
 
+    @pytest.mark.parametrize(
+        "write",
+        [
+            lambda s: setattr(s, "n", 7),
+            lambda s: s.set("n", 7),
+            lambda s: s.update({"n": 7}),
+            lambda s: s.replace(n=7),
+            lambda s: s.replace({"n": 7}),
+            lambda s: TensorDict(s=s).set(("s", "n"), 7)["s"],
+            lambda s: TensorDict(s=s).update({("s", "n"): 7})["s"],
+            lambda s: TensorDict(s=s).__setitem__(("s", "n"), 7),
+        ],
+        ids=[
+            "setattr",
+            "set",
+            "update",
+            "replace",
+            "replace_dict",
+            "nested_set",
+            "nested_update",
+            "nested_setitem",
+        ],
+    )
+    def test_scalar_field_written_in_sample(self, write, request):
+        # #1199: a number written into one sample of a batch, which holds the
+        # Python value, is the 0-d tensor that a new instance holds, so that
+        # the two work together
+        class MyClass(TensorClass):
+            n: int
+            x: torch.Tensor
+
+        def new():
+            with pytest.warns(FutureWarning, match="keeping the Python value"):
+                return MyClass(n=5, x=torch.zeros(()))
+
+        def sample():
+            s = MyClass(n=1, x=torch.zeros(3), batch_size=[3])[0]
+            assert type(s.n) is int
+            with warnings.catch_warnings(record=True) as record:
+                warnings.simplefilter("always")
+                out = write(s)
+            # as in every tensorclass with an empty batch size, update() does
+            # not warn
+            warned = "update" not in request.node.callspec.id
+            assert len(record) == warned
+            for w in record:
+                assert w.category is FutureWarning and w.filename == __file__
+                assert "The int given to the field 'n'" in str(w.message)
+            return out if isinstance(out, MyClass) else s
+
+        def module(c):
+            module = torch.nn.Module()
+            module.params = TensorDictParams(TensorDict(c=c))
+            return module
+
+        n = sample()._tensordict.get("n")
+        assert type(n) is torch.Tensor and n.dtype == torch.int64
+        assert n.shape == () and n == 7
+        assert new().update_(sample()).n == 7
+        assert new().copy_(sample()).n == 7
+        assert torch.stack([sample(), new()]).n.tolist() == [7, 5]
+        c = new()
+        c[...] = sample()
+        assert c.n == 7
+        for source, dest, expected in ((sample(), new(), 7), (new(), sample(), 5)):
+            dest = module(dest)
+            dest.load_state_dict(module(source).state_dict())
+            assert dest.params["c"].n == expected
+
+    def test_scalar_field_written_in_sample_types(self):
+        # #1199: as in TensorDict 0.16, a number of another type becomes a
+        # tensor too, and one that no tensor holds raises. A nocast class, an
+        # autocast class and a tensordict keep the Python number.
+        def sample(*flags, **values):
+            base = TensorClass[flags] if flags else TensorClass
+
+            class MyClass(base):
+                n: int
+                f: Optional[float] = None
+
+            return MyClass(**values, batch_size=[2])[0]
+
+        for value in (1.5, True, np.int64(3)):
+            s = sample(n=1, f=2.5)
+            td = TensorDict(s=s)
+            with pytest.warns(FutureWarning, match="given to the field 'n'"):
+                td["s", "n"] = value
+            assert s.n.dtype == torch.as_tensor(value).dtype and s.n == value
+            with pytest.warns(FutureWarning, match="given to the field 'f'"):
+                s.f = 3
+            assert s.f.dtype == torch.int64 and s.f == 3
+        # in place, a number still goes into the tensor of the field, and a
+        # locked or frozen instance raises or is copied, as before
+        td = TensorDict(s=s)
+        td.set(("s", "n"), 5, inplace=True)
+        td.set(("s", "n"), 6, inplace=True)
+        assert s.n == 6
+        with pytest.raises(RuntimeError, match="lock"):
+            TensorDict(s=sample(n=1)).lock_()["s", "n"] = 7
+        with pytest.warns(FutureWarning, match="given to the field 'n'"):
+            assert sample("frozen", n=1).lock_().replace(n=7).n.dtype == torch.int64
+        s = sample(n=1)
+        with pytest.raises(ValueError, match="numeric scalars"):
+            s.n = 2**70
+        assert s.n == 1
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            for flag in ("nocast", "autocast"):
+                s = sample(flag, n=1)
+                s.n = 7
+                assert type(s.n) is int and s.n == 7
+                TensorDict(s=s)["s", "n"] = 8
+                assert type(s.n) is int and s.n == 8
+                assert type(s.replace(n=9).n) is int
+            td = TensorDict(n=NonTensorData(1))
+            td["n"] = 7
+            assert type(td["n"]) is int
+
     def test_scalar_field_module_state_dict(self):
         # #1199: the number of an int field with an empty batch size is a
         # buffer of the modules that hold the tensorclass, and a key of their
