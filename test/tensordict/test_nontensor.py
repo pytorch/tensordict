@@ -1593,7 +1593,8 @@ class TestNonTensorData:
                 return TensorDict(x=torch.ones(()), s=f"row {i}")
             return row
 
-        td = lazy_stack([make(i) for i in range(3)])
+        # lazy_stack() would wrap a stack of tensorclasses in one
+        td = LazyStackedTensorDict(*[make(i) for i in range(3)], stack_dim=0)
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             td[0] = value
