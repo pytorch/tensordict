@@ -5357,7 +5357,9 @@ class TestNonTensorData:
         # or dict needs, and a string or a number needs none
         dst = TensorDict(s="dest").share_memory_()
         sd = TensorDict(s=source).share_memory_().state_dict()
-        monkeypatch.setattr("tensordict.tensorclass._MP_MANAGER", None)
+        # tensordict.tensorclass is the decorator, not the module
+        module = sys.modules["tensordict.tensorclass"]
+        monkeypatch.setattr(module, "_MP_MANAGER", None)
         monkeypatch.setitem(mp.current_process()._config, "daemon", True)
         dst.load_state_dict(sd)
         assert dst["s"] == source
