@@ -1581,6 +1581,25 @@ class TestNonTensorData:
         assert td.unbind(0)[0].get("s").tolist() == [[torch.tensor(0)] * 3] * 2
         assert td[1].get("s").tolist() == [[1, 2, 3], [4, 5, 6]]
 
+    @pytest.mark.parametrize("members", ["tensorclass", "params", "mixed"])
+    @pytest.mark.parametrize("value", [0, [0], torch.tensor(0)], ids=str)
+    def test_setitem_lazy_stack_of_wrappers_no_warning(self, value, members):
+        # the write asks the members themselves for their entries
+        def make(i):
+            row = _Rows(x=torch.ones(()), s=f"row {i}")
+            if members == "params":
+                return TensorDictParams(row, no_convert=True)
+            if members == "mixed" and i % 2:
+                return TensorDict(x=torch.ones(()), s=f"row {i}")
+            return row
+
+        td = lazy_stack([make(i) for i in range(3)])
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            td[0] = value
+        assert td["x"].tolist() == [0.0, 1.0, 1.0]
+        assert td.get("s").tolist() == ["row 0", "row 1", "row 2"]
+
     @pytest.mark.parametrize("nested", [False, True])
     def test_setitem_complex_keeps_strings(self, nested):
         td = source = TensorDict(

@@ -3672,7 +3672,8 @@ def _filter_empty(td: TensorDictBase) -> bool:
 def _non_tensor_rows(td: Any, key: str, read: bool) -> list[Any] | None:
     """The entries ``key`` of the innermost members of ``td``, or ``None`` if one of them is not non-tensor data.
 
-    Without ``read``, the entries that take a read are left out.
+    Without ``read``, the entries that take a read are left out. With it, those
+    after one that holds a string are.
     """
     # not the stack of the entries: a locked lazy stack caches it, and the write
     # into the members that follows would not clear it. It cannot be built
@@ -3709,6 +3710,8 @@ def _non_tensor_rows(td: Any, key: str, read: bool) -> list[Any] | None:
             if member_rows is None:
                 return None
             rows += member_rows
+            # one string decides: read no further file or store
+            read = read and not _holds_string(member_rows)
             continue
         entry = member._tensordict[key]
         if type(entry) is not entry_class:
@@ -3727,9 +3730,10 @@ def _has_nothing_to_fill(entry: Any) -> bool:
     cls = type(entry)
     if not _is_non_tensor(cls):
         return False
-    from tensordict.tensorclass import MetaData, NonTensorData
+    from tensordict.tensorclass import MetaData, NonTensorData, NonTensorStack
 
-    if _is_tensorclass(cls):
+    # exact classes: a subclass can also have its own masked_fill_
+    if cls is not NonTensorStack:
         return cls is NonTensorData or cls is MetaData
     # perf: the rows of a NonTensorStack are mostly of one class
     return set(map(type, entry.tensordicts)) <= {NonTensorData, MetaData} or all(

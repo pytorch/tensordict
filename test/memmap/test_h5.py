@@ -3989,6 +3989,31 @@ class TestH5Serialization:
         assert (stored["a"] == torch.arange(3.0)).all()
         stored.close()
 
+    def test_h5_lazy_stack_setitem_stops_at_first_string(self, tmp_path, monkeypatch):
+        # one string decides that the entry stays: the other files are not read
+        td = lazy_stack(
+            [
+                PersistentTensorDict.from_dict(
+                    TensorDict(a=torch.ones(2), s=f"row {i}"),
+                    filename=tmp_path / f"{i}.h5",
+                )
+                for i in range(6)
+            ]
+        )
+        get_str = PersistentTensorDict._get_str
+        reads = []
+
+        def counted(self, key, *args, **kwargs):
+            reads.append(key)
+            return get_str(self, key, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(PersistentTensorDict, "_get_str", counted)
+            td[0] = torch.tensor(0.0)
+        assert reads.count("s") <= 2
+        assert td["a"][0].tolist() == [0.0, 0.0]
+        assert td.get("s").tolist() == [f"row {i}" for i in range(6)]
+
     @pytest.mark.parametrize("nested", [False, True])
     @pytest.mark.parametrize("value", [0, torch.tensor(0.0)], ids=["int", "0-d"])
     def test_h5_view_setitem_number_reads_rows_only(
