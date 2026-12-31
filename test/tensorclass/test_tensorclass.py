@@ -12455,13 +12455,16 @@ class TestDeprecations:
         assert c.a == 4
 
     def test_scalar_field_over_non_tensor(self):
-        # over a NonTensorData entry, the value stays non-tensor data (#1199)
+        # over a NonTensorData entry, only the warning of the field (#1199)
         class MyClass(TensorClass):
             n: int
 
         c = MyClass(n=NonTensorData(3))
-        c.n = 4
-        assert type(c.n) is int and c.n == 4
+        with pytest.warns(FutureWarning) as record:
+            c.n = 4
+        assert len(record) == 1
+        assert "The int given to the field 'n' of MyClass" in str(record[0].message)
+        assert c.n == torch.tensor(4)
 
     @pytest.mark.parametrize("batch_size", [[], [2]])
     def test_scalar_field_routes(self, batch_size):
