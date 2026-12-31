@@ -409,6 +409,28 @@ def test_set_at_cast_non_tensor(setitem, value, lazy):
     assert td[1]["a"] == ("s" if setitem else value)
 
 
+@pytest.mark.parametrize("nested", [False, True])
+def test_scalar_field_written_in_sample(nested):
+    # #1199: compiled, a number written into one sample of a batch becomes a
+    # 0-d tensor, as in a new instance
+    class MyClass(TensorClass):
+        n: int
+        x: torch.Tensor
+
+    def write(td):
+        if nested:
+            td["s", "n"] = 7
+        else:
+            td["s"].n = 7
+        return td
+
+    def make():
+        return TensorDict(s=MyClass(n=1, x=torch.zeros(3), batch_size=[3])[0])
+
+    out = torch.compile(write, fullgraph=True, backend="eager")(make())
+    assert type(out["s"].n) is torch.Tensor and out["s"].n == 7
+
+
 @pytest.mark.parametrize(
     "value", [3, 1.5, True, enum.IntEnum("Level", ["A"]).A], ids=type
 )

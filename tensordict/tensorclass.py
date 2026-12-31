@@ -479,7 +479,6 @@ _FALLBACK_METHOD_FROM_TD = [
     "_repeat",
     "_select",  # TODO: must be specialized
     "_set_at_tuple",
-    "_set_tuple",
     "_to_module",
     "abs",
     "abs_",
@@ -940,7 +939,7 @@ def from_dataclass(
         >>> x = X(0, 0)
         >>> x2 = from_dataclass(x)
         >>> print(x2)
-        X_tc(batch_size=[], fields={a: int, b: i64[]})
+        X_tc(batch_size=[], fields={a: i64[], b: i64[]})
         >>> X2 = from_dataclass(X, autocast=True)
         >>> print(X2(a=0, b=0))
         X_tc(batch_size=[], fields={a: int, b: i64[]})
@@ -1935,6 +1934,8 @@ def _tensorclass(
         cls.set_at_ = _set_at_
     if not hasattr(cls, "_set_str"):
         cls._set_str = _set_str
+    if not hasattr(cls, "_set_tuple"):
+        cls._set_tuple = _set_tuple
     if not hasattr(cls, "_set_at_str"):
         cls._set_at_str = _set_at_str
     if not hasattr(cls, "del_") and "del_" not in expected_keys:
@@ -3015,6 +3016,27 @@ def _scalar_annotation_types(type_hint: Any) -> tuple[type, ...] | None:
         else:
             return None
     return tuple(types) or None
+
+
+def _number_over_non_tensor(self, key: Any, value: Any, non_blocking=False) -> Any:
+    """``value``, or its 0-d tensor if it is a number written over the ``NonTensorData`` of an int, float or bool field.
+
+    With an empty batch size, these fields hold numbers as 0-d tensors. The
+    tensordict would keep a number written over a ``NonTensorData``, such as
+    one row of a batch, as non-tensor data, which ``update_``, ``torch.stack``
+    and state dicts do not mix with the tensor of a new instance.
+    """
+    cls = type(self)
+    td = self._tensordict
+    if (
+        key in cls._scalar_fields
+        and isinstance(value, _td_base._SCALAR_TYPES)
+        and not (cls._nocast or cls._autocast or td.batch_dims)
+        and is_non_tensor(dest := td._get_str(key, None))
+        and is_tensorclass(dest)
+    ):
+        return td._validate_value(value, non_blocking=non_blocking, key=key)
+    return value
 
 
 def _set_tensorclass_type_hints(cls: type, type_hints: dict[str, Any]) -> None:
@@ -4477,6 +4499,28 @@ def _wrap_td_method(
 
             wrapped_func.__doc__ = doc
             return wrapped_func
+        if funcname == "replace":
+
+            def wrapped_func(self, *args, **kwargs):
+                scalar_fields = type(self)._scalar_fields
+                if scalar_fields:
+                    if args and isinstance(args[0], dict):
+                        entries = {
+                            k: _number_over_non_tensor(self, k, v)
+                            for k, v in args[0].items()
+                        }
+                        args = (entries, *args[1:])
+                    for key in kwargs:
+                        if key in scalar_fields:
+                            kwargs[key] = _number_over_non_tensor(
+                                self, key, kwargs[key]
+                            )
+                td = self._tensordict
+                result = td.replace(*args, **kwargs)
+                return self if result is td else deliver_result(self, result, {})
+
+            wrapped_func.__doc__ = doc
+            return wrapped_func
         if funcname not in _FIELD_KEY_ARGUMENT:
             wrapped_func.__doc__ = doc
             return wrapped_func
@@ -4606,9 +4650,9 @@ def _clear_none_entries(self, keys: list[str], keys_to_update=None) -> None:
 def _update_scalar_fields(self, input_dict: dict, keys_to_update) -> dict:
     """Sets the numbers that ``input_dict`` gives to ``int``, ``float`` or ``bool`` fields as ``setattr`` does.
 
-    ``setattr`` keeps such a number as ``NonTensorData`` (#1199), where the
-    dict path of ``update`` would make it a 0-d tensor. Returns the other
-    entries.
+    With a non-empty batch size, ``setattr`` keeps such a number as
+    ``NonTensorData`` (#1199), where the dict path of ``update`` would make it
+    a 0-d tensor that does not fit the batch size. Returns the other entries.
     """
     scalar_fields = type(self)._scalar_fields
     selected = (
@@ -4712,11 +4756,10 @@ def _update(
             and not update_batch_size
             and not type(self)._nocast
             and not self._is_non_tensor
-            # an autocast class keeps the 0-d tensor of an empty batch size
-            and (self._tensordict.batch_dims or not type(self)._autocast)
+            and self._tensordict.batch_dims
             and not self._tensordict.is_locked
         ):
-            # As setattr does (#1199)
+            # As setattr does (#1199): these calls raised before
             input_dict_or_td = _update_scalar_fields(
                 self, input_dict_or_td, keys_to_update
             )
@@ -5327,12 +5370,6 @@ def _from_dict(
         auto_batch_size=auto_batch_size,
         non_tensor_scalars=not for_update,
     )
-    if not for_update and not (td.batch_dims or cls._nocast or cls._autocast):
-        # Keep the Python value of an int, float or bool field, as the
-        # constructor does (#1199). With a non-empty batch size, td has it.
-        for key, scalar_types in cls._scalar_fields.items():
-            if isinstance(input_dict.get(key), scalar_types):
-                td.set_non_tensor(key, input_dict[key])
     if defaults and not _FROM_DICT_AS_GIVEN.value:
         _set_defaults(cls, td, defaults)
     return cls.from_tensordict(tensordict=td, non_tensordict={})
@@ -5771,17 +5808,13 @@ def _set(
             return set_tensor()
         elif not cls._nocast and issubclass(value_type, (int, float, bool, np.ndarray)):
             scalar_types = cls._scalar_fields.get(key)
-            if (
-                scalar_types is not None
-                and not self_is_non_tensor
-                and isinstance(value, scalar_types)
-            ):
-                # Keep the Python value (#1199). A write in place goes into the
-                # tensor that the field holds, or raises.
-                td = self._tensordict
-                if not inplace or not (td.batch_dims or key in td.keys()):
+            if scalar_types is not None and not self_is_non_tensor and not inplace:
+                if self._tensordict.batch_dims and isinstance(value, scalar_types):
+                    # A 0-d tensor would not fit the batch size and raise: keep
+                    # the Python value. A write in place still raises.
                     return set_tensor(non_tensor=True)
-            return set_tensor()
+                value = _number_over_non_tensor(self, key, value, non_blocking)
+            return set_tensor(value=value)
         elif issubclass(value_type, list):
             # set() will take care of casting to non tensor
             non_tensor = False
@@ -5880,6 +5913,24 @@ def _set_str(
         validated=validated,
         ignore_lock=ignore_lock,
         non_blocking=non_blocking,
+    )
+    return self
+
+
+def _set_tuple(
+    self,
+    key: tuple[str, ...],
+    value: Any,
+    *,
+    inplace: bool,
+    validated: bool,
+    non_blocking: bool = False,
+):
+    # BEST_ATTEMPT_INPLACE has no truth value
+    if inplace is False and len(key) == 1 and not self._tensordict.is_locked:
+        value = _number_over_non_tensor(self, key[0], value, non_blocking)
+    self._tensordict._set_tuple(
+        key, value, inplace=inplace, validated=validated, non_blocking=non_blocking
     )
     return self
 
@@ -7048,15 +7099,10 @@ class TensorClass(TensorCollection, metaclass=_TensorClassMeta):
           tensor(1)
 
       A Python scalar given to a field annotated ``int``, ``float`` or
-      ``bool`` (or an optional or union of these) stays a Python value,
-      stored as :class:`~tensordict.NonTensorData` (since TensorDict 0.17,
-      also with an empty batch size). Annotate the field ``torch.Tensor`` to
-      cast it.
-
-          >>> class Foo(TensorClass):
-          ...     n: int
-          >>> Foo(n=1).n
-          1
+      ``bool`` (or an optional or union of these) is cast too when the batch
+      size is empty, so that a stack of instances holds a tensor. With a
+      non-empty batch size, where a 0-d tensor does not fit, the Python value
+      is stored as :class:`~tensordict.NonTensorData`.
 
     - ``autocast``: when a field is set, the value is converted to the
       annotated type. For example, an ``int`` field set to

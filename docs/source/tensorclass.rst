@@ -570,11 +570,12 @@ The flags are:
 
 ``nocast``
   Python numbers and NumPy arrays stay as they are. Without this flag, an
-  ``int``, ``float``, ``bool``, or NumPy array becomes a tensor. A number
-  given to a field annotated ``int``, ``float`` or ``bool`` (or an optional
-  or union of these) is the exception: it stays a Python value, stored as
-  :class:`~tensordict.NonTensorData` (since TensorDict 0.17, also with an
-  empty batch size). Annotate the field ``torch.Tensor`` to get a tensor.
+  ``int``, ``float``, ``bool``, or NumPy array becomes a tensor. This includes
+  a number given to a field annotated ``int``, ``float`` or ``bool`` (or an
+  optional or union of these) when the batch size is empty: it becomes a 0-d
+  tensor, so that a stack of instances holds a tensor. With a non-empty batch
+  size, where a 0-d tensor does not fit, these fields store the Python value as
+  :class:`~tensordict.NonTensorData`.
 
 ``tensor_only``
   Each field must have a tensor annotation: a tensor type, a tensor collection
@@ -763,9 +764,8 @@ tensorclass type or instance from it. You do not change the class definition:
   >>> XTc(a=torch.tensor(1), b=torch.zeros(())).a
   1
 
-Without ``autocast``, ``from_dataclass(X(a=0, ...))`` keeps ``a`` as the
-Python value ``0``, and a class made by ``from_dataclass(X)`` keeps the
-tensor of ``a=torch.tensor(1)``.
+Without ``autocast`` or ``nocast``, ``from_dataclass(X(a=0, ...))`` casts
+``a`` to a 0-d tensor.
 
 It accepts the flags of a tensorclass (``autocast``, ``nocast``, ``frozen``,
 ``tensor_only``, ``shadow``), and raises the ``TypeError`` of the decorator if
