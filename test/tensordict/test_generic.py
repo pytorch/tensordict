@@ -96,6 +96,7 @@ from torch.fx.experimental.proxy_tensor import make_fx
 from torch.multiprocessing.reductions import StorageWeakRef
 from torch.nn.parameter import UninitializedTensorMixin
 from torch.overrides import TorchFunctionMode
+from torch.testing._internal.two_tensor import TwoTensor
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._pytree import tree_leaves
 
@@ -23153,6 +23154,7 @@ print("done")
             "dlpack",
             "file",
             "np_memmap",
+            "wrapper",
             pytest.param(
                 "shared",
                 marks=pytest.mark.skipif(
@@ -23163,13 +23165,16 @@ print("done")
     )
     def test_mask_shares_the_memory_of_an_entry(self, op, alias, tmp_path):
         # #4368: a mask with the memory of an entry is copied, also if it has
-        # another dtype, or another storage object on the same memory
+        # another dtype, another storage object on the same memory, or is a
+        # tensor subclass that wraps the entry
         done = torch.tensor([True, False, True])
         if alias == "view_dtype":
             done = done.to(torch.uint8)
             mask = done.view(torch.bool)
         elif alias == "data":
             mask = done.data
+        elif alias == "wrapper":
+            mask = TwoTensor(done, done)
         elif alias == "numpy":
             mask = torch.from_numpy(done.numpy())
         elif alias == "from_numpy":
@@ -23204,7 +23209,7 @@ print("done")
         else:
             td.update_at_(td[0].apply(torch.zeros_like), mask)
         assert td["obs"].tolist() == [0.0, 1.0, 0.0]
-        assert not mask.any()
+        assert not (mask.a if alias == "wrapper" else mask).any()
 
     @pytest.mark.parametrize("op", ["masked_fill_", "setitem", "update_at_"])
     @pytest.mark.parametrize("kind", ["dense", "typed", "lazy"])
