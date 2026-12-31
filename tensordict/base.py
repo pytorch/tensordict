@@ -3520,32 +3520,12 @@ def _set_at_each_key(td: TensorDictBase, value: Any, index: IndexType) -> None:
     Containers whose ``_set_at_str_takes_index_read`` is ``False`` write each
     entry with ``set_at_``.
     """
-    may_skip = False
-    if td._has_non_tensor:
-        is_number = isinstance(value, _SCALAR_OR_LIST_TYPES)
-        if is_number or not is_compiling():
-            stored = value
-            if isinstance(value, (list, tuple, np.ndarray)):
-                # a list of strings, for instance, is stored as non-tensor
-                # data. Not in a helper: Dynamo can compile one on its own
-                stored = td._validate_value(value, check_shape=False)
-            may_skip = isinstance(
-                stored, (Tensor, *_SCALAR_TYPES, complex, np.complexfloating)
-            )
-    if not type(td)._set_at_str_takes_index_read:
-        for key in td.keys():
-            # not entry_class(): that of a view is the view's class
-            if (
-                may_skip
-                and _is_non_tensor(type(td._get_str(key, NO_DEFAULT)))
-                and (is_number or _entry_holds_string(td, key))
-            ):
-                continue
-            td.set_at_(key, value, index)
-        return
-    if not isinstance(index, (int, slice, Tensor)):
+    takes_index_read = type(td)._set_at_str_takes_index_read
+    if takes_index_read and not isinstance(index, (int, slice, Tensor)):
         # a lazy stack passes the index on as it is
         index = _entry_index(index)
+    is_number = isinstance(value, _SCALAR_OR_LIST_TYPES)
+    may_skip = None  # known from the first entry that can be non-tensor data
     # perf: read the entries from the dict of a TensorDict, and cast a number
     # once per dtype. is_compiling() before the type of the number: compiled
     # code gets no new guard
@@ -3554,23 +3534,38 @@ def _set_at_each_key(td: TensorDictBase, value: Any, index: IndexType) -> None:
     if eager and type(value) in (int, float, bool) and not _is_jit_tracing():
         casts = {}
     for key in td._tensordict if eager else td.keys():
-        if casts is not None:
-            leaf = td._tensordict[key]
-            if type(leaf) is Tensor and leaf.is_cpu:
-                cast = casts.get(leaf.dtype)
-                if cast is None:
-                    cast = casts[leaf.dtype] = _cast_scalar(value, leaf)
-                leaf[index] = cast
-                continue
-        if (
-            may_skip
-            and _is_non_tensor(td.entry_class(key))
-            and (is_number or _entry_holds_string(td, key))
-        ):
+        leaf = td._tensordict[key] if eager else None
+        if casts is not None and type(leaf) is Tensor and leaf.is_cpu:
+            cast = casts.get(leaf.dtype)
+            if cast is None:
+                cast = casts[leaf.dtype] = _cast_scalar(value, leaf)
+            leaf[index] = cast
             continue
-        td._set_at_str(
-            key, value, index, validated=False, non_blocking=False, index_read=True
-        )
+        if not eager or _is_non_tensor(type(leaf)):
+            if may_skip is None:
+                may_skip = (is_number or not is_compiling()) and td._has_non_tensor
+                if may_skip:
+                    stored = value
+                    if isinstance(value, (list, tuple, np.ndarray)):
+                        # a list of strings, for instance, is stored as
+                        # non-tensor data. Not in a helper: Dynamo can compile
+                        # one on its own
+                        stored = td._validate_value(value, check_shape=False)
+                    may_skip = isinstance(
+                        stored, (Tensor, *_SCALAR_TYPES, complex, np.complexfloating)
+                    )
+            if (
+                may_skip
+                and (eager or _is_non_tensor_entry(td, key))
+                and (is_number or _entry_holds_string(td, key))
+            ):
+                continue
+        if takes_index_read:
+            td._set_at_str(
+                key, value, index, validated=False, non_blocking=False, index_read=True
+            )
+        else:
+            td.set_at_(key, value, index)
 
 
 def _empty_misfit(
@@ -3670,6 +3665,21 @@ def _filter_empty(td: TensorDictBase) -> bool:
         else:
             kept = True
     return not kept and td.is_empty()
+
+
+def _is_non_tensor_entry(td: Any, key: str) -> bool:
+    """Whether the entry ``key`` of ``td`` is non-tensor data, in each member of a lazy stack."""
+    td = _unwrap_params(td)
+    # not entry_class() of a stack: it raises if a member is a lazy stack that
+    # holds a tensor and non-tensor data under the key
+    members = td._members_as_lists()
+    if members is not None:
+        return all(_is_non_tensor_entry(member, key) for member in members)
+    entry_class = td.entry_class(key)
+    if _is_tensor_collection(entry_class) and not _is_non_tensor(entry_class):
+        # that of a view is the class of the view
+        entry_class = type(td._get_str(key, NO_DEFAULT))
+    return _is_non_tensor(entry_class)
 
 
 def _entry_holds_string(td: Any, key: str) -> bool:

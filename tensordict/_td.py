@@ -4055,6 +4055,7 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
             if (
                 isinstance(original, _SCALAR_OR_LIST_TYPES)
                 and isinstance(tensor_in, _SubTensorDict)
+                and tensor_in._has_non_tensor
                 and not is_tensor_collection(value)
             ):
                 # a nested tensordict tells a number, which it writes into its
