@@ -99,6 +99,7 @@ from tensordict.base import (
     _StackedOther,
     _unwrap,
     _UPDATE_ROOT,
+    _warn_update_kept,
     _write_back_members,
     _Written,
     CompatibleType,
@@ -1489,6 +1490,28 @@ def _unwrap_params(td) -> Any:
     td = _unwrap(td)
     params = getattr(td, "_param_td", None)
     return td if params is None else _unwrap_params(params)
+
+
+def _entries_to_stack(td, key: tuple[str, ...], stacks: int = 0):
+    """Yields each entry that ``td.get(key)`` stacks, and the number of lazy stacks around it.
+
+    An entry that is missing is ``None``. ``td.get(key)`` raises if the entries
+    are of different kinds, such as a tensor and a string.
+    """
+    td = _unwrap_params(td)
+    if isinstance(td, LazyStackedTensorDict):
+        if not td.tensordicts:
+            yield None, stacks
+        for member in td.tensordicts:
+            yield from _entries_to_stack(member, key, stacks + 1)
+        return
+    entry = td._get_str(key[0], None)
+    if len(key) == 1:
+        yield entry, stacks
+    elif _is_nested_td(entry):
+        yield from _entries_to_stack(entry, key[1:], stacks)
+    else:
+        yield None, stacks
 
 
 def _copy_compiled(td, recurse, uncopied):
@@ -6207,9 +6230,12 @@ class LazyStackedTensorDict(TensorDictBase):
                         non_blocking,
                     )
                     raise
+            kept = []
             for plan in plans:
                 if plan is not None and plan[2] is not None:
-                    plan[2]()
+                    kept += plan[2]() or ()
+            if kept:
+                _warn_update_kept(kept)
         finally:
             if roots is not None:
                 _UPDATE_ROOT.roots = roots
@@ -6218,7 +6244,7 @@ class LazyStackedTensorDict(TensorDictBase):
     # Override: joins the plans of the members.
     def _update_plan(
         self, input_dict_or_td: TensorDictBase, *, non_blocking: bool
-    ) -> tuple[list[Tensor], list[Tensor], Callable[[], None] | None] | None:
+    ) -> tuple[list[Tensor], list[Tensor], Callable[[], list | None] | None] | None:
         """The plans of the members, joined; ``None`` where a member takes another route of ``update_``.
 
         Called by the ``_update_`` of a lazy stack that stacks ``self``,
@@ -6230,8 +6256,10 @@ class LazyStackedTensorDict(TensorDictBase):
         finishes = [plan[2] for plan in plans if plan[2] is not None]
 
         def finish():
+            kept = []
             for member_finish in finishes:
-                member_finish()
+                kept += member_finish() or ()
+            return kept
 
         return (
             [dest for plan in plans for dest in plan[0]],
@@ -6320,10 +6348,17 @@ class LazyStackedTensorDict(TensorDictBase):
                             )
             elif isinstance(value, LazyStackedTensorDict) and not is_compiling():
                 # a NonTensorStack, the only leaf that is a lazy stack
-                dest = member._get_tuple(_unravel_key_to_tuple(key), None)
-                if is_non_tensor(dest) and value.batch_dims > dest.batch_dims:
-                    # one value per member, as for a tensor (#3671)
-                    dim = self.stack_dim + value.batch_dims - dest.batch_dims - 1
+                entries = list(_entries_to_stack(member, _unravel_key_to_tuple(key)))
+                held, stacks = entries[0]
+                if (
+                    isinstance(held, LazyStackedTensorDict)
+                    and all(is_non_tensor(entry) for entry, _ in entries)
+                    and value.batch_dims > (batch_dims := held.batch_dims + stacks)
+                ):
+                    # one row per member, as for a tensor (#3530). A member that
+                    # holds one value gets all rows, and update_ then keeps the
+                    # value and warns (#3501)
+                    dim = self.stack_dim + value.batch_dims - batch_dims - 1
                     if dim >= 0 and value.batch_size[dim] in (len(self.tensordicts), 1):
                         row = i if value.batch_size[dim] > 1 else 0
                         value = value[(slice(None),) * dim + (row,)]
