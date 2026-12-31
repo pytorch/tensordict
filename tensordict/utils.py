@@ -45,7 +45,7 @@ from typing import (
 import numpy as np
 import torch
 from tensordict import _indexing
-from tensordict._indexing import _getitem_batch_size  # noqa: F401
+from tensordict._indexing import _getitem_batch_size
 from tensordict._nestedkey import NestedKey
 from torch import _check, Tensor
 from torch._C._functorch import (  # noqa: F401  # @manual=fbcode//caffe2:torch
@@ -778,8 +778,14 @@ def _cast_scalar(value, tensor):
 
 
 def _set_item(
-    tensor: Tensor, index: IndexType, value: Tensor, *, validated, non_blocking
-) -> Tensor:
+    tensor: Any,
+    index: IndexType,
+    value: Any,
+    *,
+    validated: bool,
+    non_blocking: bool,
+    converted: bool = False,
+) -> Any:
     # the tensor must be validated
     if not validated:
         raise RuntimeError
@@ -826,11 +832,19 @@ def _set_item(
         # number or a tensor
         if isinstance(tensor, NonTensorStack) and tensor.stack_dim != 0:
             tensor = NonTensorStack(*tensor.unbind(0), stack_dim=0)
-        tensor[index] = value
-        return tensor
-    else:
-        tensor[index] = value
-        return tensor
+    if (
+        converted
+        and getattr(type(value), "_is_tensorclass", False)
+        and not _has_minus_one(tensor.batch_size)
+    ):
+        # the caller made value from a plain value, with the batch size of the
+        # whole tensordict. If it can't expand to the batch size of the index,
+        # make it with that one
+        batch_size = _getitem_batch_size(tensor.batch_size, index)
+        if not _expands_to(value.batch_size, batch_size):
+            value = value.empty(batch_size=batch_size)
+    tensor[index] = value
+    return tensor
 
 
 class timeit:
