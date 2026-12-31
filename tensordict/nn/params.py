@@ -482,7 +482,7 @@ def _unwrap_shared_values(state_dict, metadata, td):
     metadata = dict(metadata)
     for key, dest in td.items(True, True, is_leaf=_is_leaf_nontensor):
         key = ".".join(_unravel_key_to_tuple(key))
-        if key in shared and not (dest._is_shared or dest._is_memmap):
+        if key in shared and not dest._is_shared:
             values = dict(metadata[key]["_non_tensor"])
             values["data"] = _from_shared_nontensor(values["data"])
             metadata[key] = {**metadata[key], "_non_tensor": values}

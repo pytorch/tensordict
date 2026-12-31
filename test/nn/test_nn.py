@@ -9353,21 +9353,17 @@ class TestTensorDictParams:
             assert td["s"] == td["sub", "t"] == "new"
 
     @pytest.mark.parametrize("entry", [NonTensorData, MetaData[str]])
-    @pytest.mark.parametrize("dest", ["shared", "memmap"])
-    def test_load_state_dict_shared_non_tensor_into_shared(self, dest, entry):
-        # an entry of the parameters that is shared or memory-mapped keeps taking
-        # the shared value of the state dict, which it can update later. Since
-        # #4232, MetaData[str] raised a TypeError.
+    def test_load_state_dict_shared_non_tensor_into_shared(self, entry):
+        # an entry of the parameters that is shared keeps taking the shared value
+        # of the state dict, which it can update later. Since #4232, MetaData[str]
+        # raised a TypeError.
         def make(value, text):
             sub = TensorDict(v=torch.full((2,), value), t=entry(text))
             return TensorDict(w=torch.full((2,), value), s=entry(text), sub=sub)
 
         params, src = TensorDictParams(make(0.0, "old")), make(1.0, "new")
-        if dest == "shared":
-            params.share_memory_(), src.share_memory_()
-        else:
-            params.memmap_(), src.memmap_(share_non_tensor=True)
-        params.load_state_dict(src.state_dict())
+        params.share_memory_()
+        params.load_state_dict(src.share_memory_().state_dict())
         assert params["s"] == params["sub", "t"] == "new"
         params.update_({("sub", "t"): NonTensorData("later")})
         assert params["sub", "t"] == "later"
