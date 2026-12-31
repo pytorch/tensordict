@@ -4833,7 +4833,6 @@ class LazyStackedTensorDict(TensorDictBase):
             out.names = names
         return out
 
-    # keep in sync with NonTensorStack._apply_nest
     def _apply_nest(
         self,
         fn: Callable,
