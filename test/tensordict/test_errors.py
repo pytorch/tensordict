@@ -1048,19 +1048,21 @@ class TestLock:
         for out in (td, td + 0, td.clone(), td.detach()):
             assert (get(out) == 2).all()
 
+    @pytest.mark.parametrize("folder", [False, True])
     @pytest.mark.parametrize("nested", [False, True])
     @pytest.mark.parametrize("kind", ["nested", "nested_lazy"])
-    def test_lock_cache_first_memmap_of_locked(self, kind, nested, tmp_path):
+    def test_lock_cache_first_memmap_of_locked(self, kind, nested, folder, tmp_path):
         # #4399: also the first save of a tensordict that lock_() locked, and
         # the save of a nested one, whose lock parents cache its tensors
         td, get = self._memmap_twice(kind, 0)
         td.lock_()
         td.update_(self._memmap_twice(kind, 1)[0])
         td.detach()
-        (td["n"] if nested else td).memmap_(tmp_path)
+        (td["n"] if nested else td).memmap_(tmp_path if folder else None)
         td.update_(self._memmap_twice(kind, 2)[0])
-        loaded = TensorDict.load_memmap(tmp_path)
-        assert (get(TensorDict(n=loaded) if nested else loaded) == 2).all()
+        if folder:
+            loaded = TensorDict.load_memmap(tmp_path)
+            assert (get(TensorDict(n=loaded) if nested else loaded) == 2).all()
         for out in (td, td + 0, td.clone(), td.detach()):
             assert (get(out) == 2).all()
 
@@ -1072,7 +1074,8 @@ class TestLock:
         typed = self._X4399.from_tensordict(td)
         for i in range(2):
             view.detach(), typed.detach()
-            td._cache = None  # the packed check fills it once a Packed was made
+            # as in a process that made no Packed: the check for one caches here
+            td._cache = None
             td.memmap_(tmp_path / str(i), copy_existing=True)
             td["x"].fill_(i + 1)
             assert (view.detach()["x"] == i + 1).all()

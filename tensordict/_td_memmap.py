@@ -322,7 +322,10 @@ def _complete_save(save, nodes=()) -> None:
         # A tensorclass keeps its cache on its tensordict, and a lazy stack lists
         # the lock parents of its members, which erase theirs
         if hasattr(cls, "_erase_cache_and_parents"):
-            node._erase_cache() if cls._lazy else node._erase_cache_and_parents()
+            if cls._lazy:
+                node._erase_cache()
+            else:
+                node._erase_cache_and_parents()
     if save is None:
         return
     for dest, keys in save.key_orders:
