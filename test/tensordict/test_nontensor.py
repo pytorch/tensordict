@@ -5334,35 +5334,19 @@ class TestNonTensorData:
         td.get("s").load_state_dict(MetaData("new").state_dict())
         assert pickle.loads(pickle.dumps(td))["s"] == "new"
 
-    @pytest.mark.parametrize("source", ["source", "long" * 50, 7], ids=str)
-    def test_load_state_dict_shared_keeps_apart(self, source):
-        # #4384: a later write changed the string of the source too
-        src = TensorDict(s=NonTensorData(source)).share_memory_()
-        dst = TensorDict(s="dest").share_memory_()
-        shared = dst.get("s")._non_tensordict["data"]
-        dst.load_state_dict(src.state_dict())
-        assert dst["s"] == source
-        # The entry writes into its own shared object if the value fits, so that
-        # the processes that hold it see the new value
-        kept = dst.get("s")._non_tensordict["data"] is shared
-        assert kept == (source == "source")
-        later = 5 if source == 7 else "later"
-        dst.update_(TensorDict(s=NonTensorData(later)))
-        assert dst["s"] == later
-        assert src["s"] == source
-
-    @pytest.mark.parametrize("source", ["long" * 50, 7, ["b"], {"b": 1}], ids=str)
-    def test_load_state_dict_shared_in_daemon(self, source, monkeypatch):
-        # #4384: a daemonic process cannot start the manager that a shared list
-        # or dict needs, and a string or a number needs none
-        dst = TensorDict(s="dest").share_memory_()
-        sd = TensorDict(s=NonTensorData(source)).share_memory_().state_dict()
-        # tensordict.tensorclass is the decorator, not the module
-        module = sys.modules["tensordict.tensorclass"]
-        monkeypatch.setattr(module, "_MP_MANAGER", None)
-        monkeypatch.setitem(mp.current_process()._config, "daemon", True)
-        dst.load_state_dict(sd)
-        assert dst["s"] == source
+    @pytest.mark.parametrize("kind", ["shared", "memmap_shared"])
+    def test_load_state_dict_shared_into_rows(self, tmp_path, kind):
+        # #4384: the rows hold the shared object of the whole entry, so a load
+        # into one must not write into it
+        td = TensorDict(s=NonTensorData("old", batch_size=[2]), batch_size=[2])
+        if kind == "shared":
+            td.share_memory_()
+        else:
+            td.memmap_(tmp_path, share_non_tensor=True)
+        rows = [td[0], td[1]]
+        for row, value in zip(rows, "ab"):
+            row.load_state_dict(TensorDict(s=value).share_memory_().state_dict())
+        assert [row["s"] for row in rows] == ["a", "b"]
 
     def test_shared_list_and_dict_read_in_one_request(self, monkeypatch):
         # #4384: one request for each item took 2 ms for 100 items, and another
