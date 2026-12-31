@@ -97,17 +97,10 @@ tensor(1)
 ```
 
 A Python scalar given to a field annotated `int`, `float` or
-`bool` (or an optional or union of these) stays a Python value,
-stored as [`NonTensorData`](tensordict.NonTensorData.html#tensordict.NonTensorData) (since TensorDict 0.17,
-also with an empty batch size). Annotate the field `torch.Tensor` to
-cast it.
-
-```
->>> class Foo(TensorClass):
-... n: int
->>> Foo(n=1).n
-1
-```
+`bool` (or an optional or union of these) is cast too when the batch
+size is empty, so that a stack of instances holds a tensor. With a
+non-empty batch size, where a 0-d tensor does not fit, the Python value
+is stored as [`NonTensorData`](tensordict.NonTensorData.html#tensordict.NonTensorData).
 - `autocast`: when a field is set, the value is converted to the
 annotated type. For example, an `int` field set to
 `torch.ones(())` holds `1`.
