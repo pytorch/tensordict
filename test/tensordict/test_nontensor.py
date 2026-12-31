@@ -4820,9 +4820,11 @@ class TestNonTensorData:
         if source_kind != "shared":
             assert read("src") == (source, source)
 
-    def test_load_state_dict_dense_into_memmap(self, tmp_path):
+    @pytest.mark.parametrize("share", [False, True])
+    def test_load_state_dict_dense_into_memmap(self, tmp_path, share):
         # #4384: this raised after the tensors were written
-        dst = TensorDict(x=torch.zeros(2), s="old").memmap_(tmp_path)
+        dst = TensorDict(x=torch.zeros(2), s="old")
+        dst.memmap_(tmp_path, share_non_tensor=share)
         dst.load_state_dict(TensorDict(x=torch.ones(2), s="new").state_dict())
         saved = TensorDict.load_memmap(tmp_path)
         assert dst["s"] == saved["s"] == "new"
@@ -4839,10 +4841,10 @@ class TestNonTensorData:
         assert dst["s"] == TensorDict.load_memmap(tmp_path / "dst")["s"] == "later"
         assert src["s"] == TensorDict.load_memmap(tmp_path / "src")["s"] == 7
 
-    @pytest.mark.parametrize("value", ["long" * 50, "a\0b", 2**70, 7], ids=repr)
+    @pytest.mark.parametrize("value", ["long" * 50, "a\0b", 2**70, True, 7], ids=repr)
     def test_load_state_dict_value_that_shared_memory_cuts(self, tmp_path, value):
         # #4384: no value is cut or converted without an error
-        dst = TensorDict(s=NonTensorData(3 if value == 2**70 else "dest"))
+        dst = TensorDict(s=NonTensorData(3 if value in (2**70, True) else "dest"))
         old = dst["s"]
         dst.memmap_(tmp_path, share_non_tensor=True)
         sd = TensorDict(s=NonTensorData(value)).state_dict()
