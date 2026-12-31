@@ -1581,6 +1581,26 @@ class TestNonTensorData:
         assert td.unbind(0)[0].get("s").tolist() == [[torch.tensor(0)] * 3] * 2
         assert td[1].get("s").tolist() == [[1, 2, 3], [4, 5, 6]]
 
+    @pytest.mark.parametrize("members", ["tensorclass", "params", "mixed"])
+    @pytest.mark.parametrize("value", [0, [0], torch.tensor(0)], ids=str)
+    def test_setitem_lazy_stack_of_wrappers_no_warning(self, value, members):
+        # the write asks the members themselves for their entries
+        def make(i):
+            row = _Rows(x=torch.ones(()), s=f"row {i}")
+            if members == "params":
+                return TensorDictParams(row, no_convert=True)
+            if members == "mixed" and i % 2:
+                return TensorDict(x=torch.ones(()), s=f"row {i}")
+            return row
+
+        # lazy_stack() would wrap a stack of tensorclasses in one
+        td = LazyStackedTensorDict(*[make(i) for i in range(3)], stack_dim=0)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            td[0] = value
+        assert td["x"].tolist() == [0.0, 1.0, 1.0]
+        assert td.get("s").tolist() == ["row 0", "row 1", "row 2"]
+
     @pytest.mark.parametrize("nested", [False, True])
     def test_setitem_complex_keeps_strings(self, nested):
         td = source = TensorDict(
@@ -6722,6 +6742,35 @@ os.kill(os.getpid(), signal.SIGKILL)
         if not lazy:
             assert result.x is td["x"]
         assert set(td.keys()) == {"data", "x"}
+
+    @pytest.mark.parametrize(
+        "stack,inplace", [(False, True), (True, True), (True, False)]
+    )
+    def test_masked_fill_subclass_fields(self, stack, inplace):
+        # masked_fill_ skips the strings, but not the tensor fields next to
+        # them. Not masked_fill() without a stack: clone() drops the field there
+        class WithField(NonTensorData):
+            x: torch.Tensor = None
+
+        def make(batch_size):
+            source = TensorDict(
+                data="a", x=torch.ones(*batch_size, 2), batch_size=batch_size
+            )
+            return WithField.from_tensordict(source)
+
+        entry = NonTensorStack(*[make([]) for _ in range(3)]) if stack else make([3])
+        td = TensorDict(
+            a=torch.ones(3), s=entry, t=NonTensorStack("a", "b", "c"), batch_size=[3]
+        )
+        mask = torch.tensor([True, False, True])
+        result = td.masked_fill_(mask, 0) if inplace else td.masked_fill(mask, 0)
+        assert (result is td) == inplace
+        filled = [0.0, 1.0, 0.0]
+        assert result["a"].tolist() == filled
+        assert result.get("t").tolist() == ["a", "b", "c"]
+        rows = result.get("s").unbind(0)
+        assert [row.x.tolist() for row in rows] == [[value] * 2 for value in filled]
+        assert [row.data for row in rows] == ["a"] * 3
 
     def test_from_tensordict_subclass_ragged_field(self):
         # #4192: a field of uneven shape doesn't stop the read of the value

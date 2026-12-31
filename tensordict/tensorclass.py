@@ -348,6 +348,7 @@ _FALLBACK_METHOD_FROM_TD_NOWRAP = [
     "_has_names",
     "_items_list",
     "_maybe_names",
+    "_members_as_lists",
     "_multithread_apply_flat",
     "_multithread_apply_nest",
     "_multithread_rebuild",  # rebuild checks if self is a non tensor

@@ -3558,12 +3558,10 @@ def _set_at_each_key(td: TensorDictBase, value: Any, index: IndexType) -> None:
                     may_skip = isinstance(
                         stored, (Tensor, *_SCALAR_TYPES, complex, np.complexfloating)
                     )
-            if (
-                may_skip
-                and (eager or _is_non_tensor_entry(td, key))
-                and (is_number or _entry_holds_string(td, key))
-            ):
-                continue
+            if may_skip:
+                rows = [leaf] if eager else _non_tensor_rows(td, key, not is_number)
+                if rows is not None and (is_number or _holds_string(rows)):
+                    continue
         if takes_index_read:
             td._set_at_str(
                 key, value, index, validated=False, non_blocking=False, index_read=True
@@ -3671,53 +3669,104 @@ def _filter_empty(td: TensorDictBase) -> bool:
     return not kept and td.is_empty()
 
 
-def _is_non_tensor_entry(td: Any, key: str) -> bool:
-    """Whether the entry ``key`` of ``td`` is non-tensor data, in each member of a lazy stack."""
-    # not entry_class() of a stack: it raises if a member is a lazy stack that
-    # holds a tensor and non-tensor data under the key
-    members = td._members_as_lists()
-    if members is not None:
-        return all(_is_non_tensor_entry(member, key) for member in members)
-    entry_class = td.entry_class(key)
-    if _is_tensor_collection(entry_class) and not _is_non_tensor(entry_class):
-        # that of a view is the class of the view
-        entry_class = type(td._get_str(key, NO_DEFAULT))
-    return _is_non_tensor(entry_class)
+def _non_tensor_rows(td: Any, key: str, read: bool) -> list[Any] | None:
+    """The entries ``key`` of the innermost members of ``td``, or ``None`` if one of them is not non-tensor data.
 
-
-def _entry_holds_string(td: Any, key: str) -> bool:
-    """Whether a row of the non-tensor entry ``key`` of ``td`` holds a ``str`` or ``bytes``."""
-    # not the stack of the members' entries: a locked lazy stack caches it, and
-    # the write into the members that follows would not clear it
+    Without ``read``, the entries that take a read are left out. With it, those
+    after one that holds a string are.
+    """
+    # not the stack of the entries: a locked lazy stack caches it, and the write
+    # into the members that follows would not clear it. It cannot be built
+    # either where a member holds a tensor and another one a string
     members = td._members_as_lists()
     if members is None:
-        return _holds_string(td._get_str(key, NO_DEFAULT))
-    return any(_entry_holds_string(member, key) for member in members)
+        entry_class = td.entry_class(key)
+        if _is_tensor_collection(entry_class) and not _is_non_tensor(entry_class):
+            # that of a view is the class of the view
+            entry_class = type(td._get_str(key, NO_DEFAULT))
+        if not _is_non_tensor(entry_class):
+            return None
+        return [td._get_str(key, NO_DEFAULT)] if read else []
+    rows = []
+    # perf: each class is looked at once, and the entries are read from the
+    # dicts, as the methods of a tensorclass are slow to call
+    entry_class = wrapper = wrapped = None
+    for member in members:
+        cls = type(member)
+        if cls is not _TENSORDICT_TYPE:
+            if cls is not wrapper:
+                wrapper = cls
+                wrapped = (
+                    "_tensordict"
+                    if _is_tensorclass(cls)
+                    else "_param_td"
+                    if issubclass(cls, torch.nn.Module)
+                    else getattr(cls, "_wrapped_attr", None)
+                )
+            if wrapped is not None:
+                member = getattr(member, wrapped)
+        if type(member) is not _TENSORDICT_TYPE:
+            member_rows = _non_tensor_rows(member, key, read)
+            if member_rows is None:
+                return None
+            rows += member_rows
+            # one string decides: read no further file or store
+            read = read and not _holds_string(member_rows)
+            continue
+        entry = member._tensordict[key]
+        if type(entry) is not entry_class:
+            entry_class = type(entry)
+            if not _is_non_tensor(entry_class):
+                return None
+        rows.append(entry)
+    return rows
 
 
-def _holds_string(entry: Any) -> bool:
-    """Whether a row of the non-tensor data ``entry`` holds a ``str`` or ``bytes``."""
-    if _is_tensorclass(type(entry)):
-        return isinstance(entry.data, (str, bytes))
-    if not _is_tensor_collection(type(entry)):
-        # a TensorDictStore gives the value itself
-        return isinstance(entry, (str, bytes))
+def _has_nothing_to_fill(entry: Any) -> bool:
+    """Whether ``entry`` is non-tensor data without a tensor that ``masked_fill_`` writes into.
+
+    A subclass of ``NonTensorData`` can have fields that hold tensors.
+    """
+    cls = type(entry)
+    if not _is_non_tensor(cls):
+        return False
+    from tensordict.tensorclass import MetaData, NonTensorData, NonTensorStack
+
+    # exact classes: a subclass can also have its own masked_fill_
+    if cls is not NonTensorStack:
+        return cls is NonTensorData or cls is MetaData
+    # perf: the rows of a NonTensorStack are mostly of one class
+    return set(map(type, entry.tensordicts)) <= {NonTensorData, MetaData} or all(
+        _has_nothing_to_fill(row) for row in entry.tensordicts
+    )
+
+
+def _holds_string(rows: Iterable[Any]) -> bool:
+    """Whether one of ``rows``, the values or entries of non-tensor data, holds a ``str`` or ``bytes``."""
     # perf: the value of a row is read directly, unless shared memory wraps it,
     # and its type is looked at once
     others = _NUMBER_TYPES
-    for row in entry.tensordicts:
+    for row in rows:
         fields = getattr(row, "_non_tensordict", None)
-        value = NO_DEFAULT if fields is None else fields.get("data", NO_DEFAULT)
+        if fields is not None:
+            # None for a tensor, which is not in this dict
+            value = fields.get("data")
+        elif _is_tensor_collection(type(row)):
+            # a NonTensorStack
+            if _holds_string(row.tensordicts):
+                return True
+            continue
+        else:
+            # a TensorDictStore gives the value itself
+            value = row
         cls = type(value)
         if cls in others:
             continue
-        if value is NO_DEFAULT or issubclass(cls, SynchronizedBase):
-            if _holds_string(row):
-                return True
-        elif issubclass(cls, (str, bytes)):
+        if issubclass(cls, SynchronizedBase):
+            cls = type(row.data)
+        if issubclass(cls, (str, bytes)):
             return True
-        else:
-            others = others | {cls}
+        others = others | {cls}
     return False
 
 
@@ -14028,7 +14077,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             if type(item) is _TENSORDICT_TYPE:
                 # the mask is checked; a subclass may override masked_fill_
                 item._masked_fill_(mask_expand, value)
-            else:
+            elif is_compiling() or not _has_nothing_to_fill(item):
+                # is_compiling() first: compiled code gets no new guard
                 item.masked_fill_(mask_expand, value)
         return self
 

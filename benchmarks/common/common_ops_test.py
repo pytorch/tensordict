@@ -949,6 +949,26 @@ def test_setitem_number(benchmark, index):
     benchmark(td.__setitem__, idx, 0)
 
 
+@pytest.mark.parametrize("value", ["number", "tensor"])
+@pytest.mark.parametrize("members", [8, 256])
+def test_setitem_lazy_stack_strings(benchmark, members, value):
+    """``lazy[0] = value`` on a lazy stack whose members hold one string each."""
+    td = LazyStackedTensorDict.lazy_stack(
+        [TensorDict(x=torch.ones(4), s=f"row {i}") for i in range(members)], 0
+    )
+    benchmark(td.__setitem__, 0, 0 if value == "number" else torch.tensor(0.0))
+
+
+def test_masked_fill__strings(benchmark):
+    """``td.masked_fill_(mask, 0)`` next to an entry with one string per row."""
+    td = TensorDict(
+        x=torch.ones(256, 4),
+        s=NonTensorStack(*[f"row {i}" for i in range(256)]),
+        batch_size=[256],
+    )
+    benchmark(td.masked_fill_, torch.arange(256) % 4 == 0, 0)
+
+
 def test_setitem(benchmark, td, c):
     def exec_setitem():
         tdc = td.clone()
