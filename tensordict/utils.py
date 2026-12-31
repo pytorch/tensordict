@@ -1038,31 +1038,26 @@ def _unfold_sequence(seq):
                 raise _CallableInCacheKey
 
 
-# the types of the arguments that are their own cache key
-_PLAIN_CACHE_KEYS = frozenset({bool, int, str})
-
-
 def _make_cache_key(args, kwargs):
     """Creates a key for the cache such that memory footprint is minimized.
 
     Returns ``None`` if an argument is callable: such a call is not cached.
     """
     # Fast path for the common args
-    if not args and not kwargs:
-        return ((), ())
-    elif not kwargs and (
-        (len(args) == 1 and type(args[0]) is str)
-        or _PLAIN_CACHE_KEYS.issuperset(map(type, args))
-    ):
-        return (args, ())
-    else:
-        try:
-            return (
-                tuple(_unfold_sequence(args)),
-                tuple(_unfold_sequence(sorted(kwargs.items()))),
-            )
-        except _CallableInCacheKey:
-            return None
+    if not kwargs:
+        for arg in args:
+            cls = type(arg)
+            if cls is not bool and cls is not str and cls is not int:
+                break
+        else:
+            return (args, ())
+    try:
+        return (
+            tuple(_unfold_sequence(args)),
+            tuple(_unfold_sequence(sorted(kwargs.items()))),
+        )
+    except _CallableInCacheKey:
+        return None
 
 
 def _cache_while_locked(fun):

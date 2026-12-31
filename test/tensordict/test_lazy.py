@@ -3547,6 +3547,20 @@ class TestLazyStackedTensorDict:
                 expected = values * i if op == "add_" else values
                 assert (td["n", "x"] == expected).all()
 
+    def test_arithmetic_other_stack_dim_locked_after_partial_update_(self):
+        # update_() with some of the keys keeps no paths for the calls with all
+        # of them: these find the stack along another dim too (#4075)
+        values = torch.arange(1.0, 5.0).view(2, 2)
+
+        def stack(dim):
+            return self._stack_of_values(values, dim, "root").select("x")
+
+        td = TensorDict(m=stack(0), n=stack(0), batch_size=[2, 2]).lock_()
+        td.update_(TensorDict(m=stack(0), batch_size=[2, 2]))
+        td.add_(TensorDict(m=stack(0), n=stack(1), batch_size=[2, 2]))
+        assert (td["m", "x"] == values * 2).all()
+        assert (td["n", "x"] == values * 2).all()
+
     @pytest.mark.parametrize("held", [True, False])
     @pytest.mark.parametrize(
         "op",
