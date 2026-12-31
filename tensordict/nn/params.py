@@ -1934,14 +1934,28 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
             cast(TensorDictBase, empty).load_state_dict(
                 state_dict, strict=False, from_flatten=from_flatten
             )
-            data = self._param_td._fast_apply(
-                _data_and_non_tensor, is_leaf=_is_leaf_nontensor, propagate_lock=True
+            data = cast(
+                TensorDictBase,
+                self._param_td._fast_apply(
+                    _data_and_non_tensor,
+                    is_leaf=_is_leaf_nontensor,
+                    propagate_lock=True,
+                ),
             )
-            cast(TensorDictBase, data).load_state_dict(
+            # The parameters keep their batch sizes: the load gives those of the
+            # state dict to data, and so to the non-tensor entries.
+            entries: list[tuple[Any, torch.Size]] = [
+                (value, value.batch_size)
+                for value in data.values(True, True, is_leaf=_is_leaf_nontensor)
+                if _is_non_tensor(type(value))
+            ]
+            data.load_state_dict(
                 _fit_shared_values(state_dict, _metadata, data),
                 strict=False,
                 from_flatten=from_flatten,
             )
+            for value, batch_size in entries:
+                value.batch_size = batch_size
             return self
 
         state_dict_tensors = {}

@@ -7660,7 +7660,17 @@ class NonTensorDataBase(TensorClass):
         if isinstance(input_dict_or_td, NonTensorDataBase):
             data = input_dict_or_td.data
             if inplace and self._tensordict._is_shared:
-                _update_shared_nontensor(self._non_tensordict["data"], data)
+                own = self._non_tensordict["data"]
+                try:
+                    _update_shared_nontensor(own, data)
+                except NotImplementedError:
+                    # Shared memory can't store own, such as None. A write of the
+                    # same value changes nothing, except from self: load_state_dict
+                    # puts the new value there and then writes self.
+                    if input_dict_or_td is self or not (
+                        own is data or _exactly_equal(own, data)
+                    ):
+                        raise
                 return self
             elif inplace and self._is_memmap:
                 _is_memmaped_from_above = self._is_memmaped_from_above()
