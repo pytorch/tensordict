@@ -485,6 +485,53 @@ def test_setitem_compiles(value, non_tensor, lazy):
     assert out.tolist() == [expected, expected, 1.0]
 
 
+@pytest.mark.parametrize(
+    "value,lazy",
+    [(0, False), (0, True), (torch.tensor(0.0), False)],
+    ids=["number-dense", "number-lazy", "tensor-dense"],
+)
+def test_setitem_new_strings_no_recompile(value, lazy):
+    # #4368: td[index] = value does not read the strings, in compiled code: new
+    # ones compile no new graph. A number leaves them unchanged
+    def fn(td):
+        td[0] = value
+
+    counter = CompileCounterWithBackend("eager")
+    compiled = torch.compile(fn, backend=counter)
+    for i in range(3):
+        strings = [f"a{i}", f"b{i}", f"c{i}"]
+        td = TensorDict(x=torch.ones(3), s=NonTensorStack(*strings), batch_size=[3])
+        if lazy:
+            td = lazy_stack([row.clone() for row in td.unbind(0)])
+        compiled(td)
+        assert td["x"].tolist() == [0.0, 1.0, 1.0]
+        if isinstance(value, int):
+            assert td.get("s").tolist() == strings
+    assert counter.frame_count == 1
+
+
+def test_lazy_setitem_list_non_tensor_graphs():
+    # #4368: a list of numbers written at a mask next to non-tensor data builds
+    # as many graphs as without it
+    mask = torch.tensor([True, False, True])
+
+    def fn(td):
+        td[mask] = [1, 2]
+
+    frames = []
+    for non_tensor in (False, True):
+        td = TensorDict(x=torch.zeros(3, 2), batch_size=[3])
+        if non_tensor:
+            td["s"] = NonTensorData("a", batch_size=[3])
+        td = lazy_stack([row.clone() for row in td.unbind(0)])
+        torch._dynamo.reset()
+        counter = CompileCounterWithBackend("eager")
+        torch.compile(fn, backend=counter)(td)
+        assert td["x"].tolist() == [[1.0, 2.0], [0.0, 0.0], [1.0, 2.0]]
+        frames.append(counter.frame_count)
+    assert frames[0] == frames[1]
+
+
 @pytest.mark.parametrize("n", [1, 2])
 def test_lazy_inplace_op_larger_batch_compiles(n):
     # The FutureWarning for a larger batch size (#4178) is skipped under

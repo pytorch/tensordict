@@ -6445,6 +6445,8 @@ def _load_state_dict(
         non_tensor = local_metadata.get("_non_tensor", {})
         _non_tensordict = super(type(self), self).__getattribute__("_non_tensordict")
         td = super(type(self), self).__getattribute__("_tensordict")
+        if type(self)._is_non_tensor and (td._is_shared or td._is_memmap):
+            non_tensor = _in_own_storage(self, non_tensor)
         for key, value in non_tensor.items():
             if key not in type(self).__dataclass_fields__:
                 raise KeyError(f"Key '{key}' wasn't expected in the state-dict.")
@@ -6506,6 +6508,37 @@ def _load_state_dict(
     return self
 
 
+def _in_own_storage(self, non_tensor: dict[str, Any]) -> dict[str, Any]:
+    """The values that ``load_state_dict`` stores in ``self``, a shared or memory-mapped non-tensor entry, for those of a state dict.
+
+    The state dict of such an entry holds its folder and its shared object:
+    with these, later writes to ``self`` would go to the source (#4384).
+    """
+    own = self._non_tensordict
+    td = self._tensordict
+    non_tensor = dict(non_tensor)
+    shares = td._is_shared
+    if td._is_memmap:
+        # a source that says that it does not share its value stops the sharing
+        source = non_tensor.get("_metadata") or {}
+        metadata = own["_metadata"]
+        shares = metadata["_share_non_tensor"] and source.get("_share_non_tensor", True)
+        non_tensor["_metadata"] = {**metadata, "_share_non_tensor": shares}
+    if "data" in non_tensor:
+        value = _from_shared_nontensor(non_tensor["data"])
+        was_shared = value is not non_tensor["data"]
+        # A plain value that a shared entry can't take stays as it is, and the
+        # write that follows in the parent raises
+        if shares and (was_shared or td._is_memmap):
+            if _holds_unchanged(own["data"], value):
+                _update_shared_nontensor(own["data"], value)
+                value = own["data"]
+            elif was_shared:
+                value = _share_memory_nontensor(value, manager=_mp_manager())
+        non_tensor["data"] = value
+    return non_tensor
+
+
 def _load_state_dict_legacy(
     self, state_dict: dict[str, Any], strict=True, assign=False, from_flatten=False
 ):
@@ -6514,6 +6547,9 @@ def _load_state_dict_legacy(
         if not isinstance(key, str):
             raise TypeError("Only str keys are allowed when calling load_state_dict.")
         if key == "_non_tensordict":
+            td = super(type(self), self).__getattribute__("_tensordict")
+            if type(self)._is_non_tensor and (td._is_shared or td._is_memmap):
+                item = _in_own_storage(self, item)
             for sub_key, sub_item in item.items():
                 if isinstance(sub_item, dict) and "_non_tensordict" in sub_item:
                     raise RuntimeError(
@@ -10049,9 +10085,10 @@ def _holds_shared_value(nontensor, value) -> bool:
 
 def _update_shared_nontensor(nontensor, val):
     if isinstance(nontensor, multiprocessing.managers.ListProxy):
-        nontensor[:] = []
-        nontensor.extend(val)
+        # list() and dict() first: val can be nontensor itself
+        nontensor[:] = list(val)
     elif isinstance(nontensor, multiprocessing.managers.DictProxy):
+        val = dict(val)
         nontensor.clear()
         nontensor.update(val)
     elif isinstance(nontensor, multiprocessing.sharedctypes.Synchronized):
@@ -10116,6 +10153,26 @@ def _shared_nontensor_value(nontensor, val):
     except Exception:
         return NO_DEFAULT
     return val
+
+
+def _holds_unchanged(nontensor, val) -> bool:
+    """Whether :func:`_update_shared_nontensor` writes ``val`` into ``nontensor`` without an error, a cut or a conversion."""
+    cls = type(val)
+    if cls is str:
+        return (
+            isinstance(nontensor, multiprocessing.sharedctypes.SynchronizedString)
+            and "\0" not in val
+            and len(val.encode("utf-8")) <= len(nontensor)
+        )
+    if cls is list:
+        return isinstance(nontensor, multiprocessing.managers.ListProxy)
+    if cls is dict:
+        return isinstance(nontensor, multiprocessing.managers.DictProxy)
+    return (
+        isinstance(nontensor, multiprocessing.sharedctypes.Synchronized)
+        and type(nontensor.value) is cls
+        and (cls is not int or -(2**63) <= val < 2**63)
+    )
 
 
 def _stored_non_tensor(dest, source, break_on_memmap: bool | None = None):

@@ -23231,6 +23231,48 @@ print("done")
                 assert (leaf[[0, 2]] == 0).all() and (leaf[1] == 1).all()
 
     @pytest.mark.parametrize("op", ["masked_fill_", "setitem", "update_at_"])
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize("data", ["string", "strings", "mask", "masks"])
+    def test_mask_is_not_copied_for_non_tensor_entries(
+        self, op, nested, data, monkeypatch
+    ):
+        # #4368: a write replaces the values of non-tensor data, and never
+        # their memory: a mask that only such an entry can hold is not copied
+        mask = torch.tensor([True, False, True])
+
+        def make(mask):
+            entry = {
+                "string": NonTensorData("a", batch_size=[3]),
+                "strings": NonTensorStack("a", "b", "c"),
+                "mask": NonTensorData(mask, batch_size=[3]),
+                "masks": NonTensorStack(mask, "b", mask),
+            }[data]
+            td = TensorDict(s=entry, obs=torch.ones(3), batch_size=[3])
+            return TensorDict(n=td, batch_size=[3]) if nested else td
+
+        td = make(mask)
+        value = make(torch.zeros(3, dtype=torch.bool))[:2].apply(torch.zeros_like)
+        clone = torch.Tensor.clone
+        copied = []
+
+        def counted(self, *args, **kwargs):
+            copied.append(self is mask)
+            return clone(self, *args, **kwargs)
+
+        monkeypatch.setattr(torch.Tensor, "clone", counted)
+        if op == "masked_fill_":
+            td.masked_fill_(mask, 0)
+        elif op == "setitem":
+            td[mask] = value
+        else:
+            td.update_at_(value, mask)
+        monkeypatch.undo()
+        assert not any(copied)
+        assert mask.tolist() == [True, False, True]
+        obs = td["n", "obs"] if nested else td["obs"]
+        assert obs.tolist() == [0.0, 1.0, 0.0]
+
+    @pytest.mark.parametrize("op", ["masked_fill_", "setitem", "update_at_"])
     @pytest.mark.parametrize(
         "alias",
         [

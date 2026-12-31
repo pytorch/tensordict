@@ -23,6 +23,7 @@ from collections.abc import Iterable, Mapping, MutableMapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from functools import lru_cache, wraps
 from itertools import filterfalse
+from multiprocessing.sharedctypes import SynchronizedBase
 from pathlib import Path
 from textwrap import indent
 from threading import local, RLock
@@ -3462,8 +3463,13 @@ def _may_hold(td: Any, tensor: Tensor) -> bool:
         if type(value) is Tensor:
             if value is tensor:
                 return True
-        # a memory-mapped tensor is never the mask, which is an exact Tensor
-        elif not isinstance(value, MemoryMappedTensor) and _may_hold(value, tensor):
+        # a memory-mapped tensor is never the mask, which is an exact Tensor. A
+        # write replaces the values of non-tensor data, never their memory
+        elif (
+            not isinstance(value, MemoryMappedTensor)
+            and not _is_non_tensor(type(value))
+            and _may_hold(value, tensor)
+        ):
             return True
     return False
 
@@ -3506,26 +3512,21 @@ def _set_at_each_key(td: TensorDictBase, value: Any, index: IndexType) -> None:
     ``__setitem__`` (no Ellipsis left; ``None`` may remain). A tensor entry
     casts the value to its dtype, and a nested tensordict writes it into each
     of its entries. A list of numbers or a number leaves the non-tensor
-    entries unchanged, where any other value is written into them too. The
-    choice depends on the type of ``value`` and the types of the entries,
-    never on tensor data.
+    entries unchanged (#2522), and a tensor those with a string in any row,
+    where any other value is written into them too. The choice depends on the
+    types of the values that the entries hold, never on tensor data. Compiled
+    code can write a tensor over strings: to look at them, it would compile
+    again for each new one.
 
-    A shared or memmap container raises for a number and a non-tensor entry.
-    Containers whose ``_set_at_each_key_skips_non_tensor`` is ``False`` write
-    each entry with ``set_at_``.
+    Containers whose ``_set_at_str_takes_index_read`` is ``False`` write each
+    entry with ``set_at_``.
     """
-    if not type(td)._set_at_each_key_skips_non_tensor:
-        for key in td.keys():
-            td.set_at_(key, value, index)
-        return
-    skip_non_tensor = (
-        isinstance(value, _SCALAR_OR_LIST_TYPES)
-        and td._has_non_tensor
-        and _is_numeric(td, value)
-    )
-    if not isinstance(index, (int, slice, Tensor)):
+    takes_index_read = type(td)._set_at_str_takes_index_read
+    if takes_index_read and not isinstance(index, (int, slice, Tensor)):
         # a lazy stack passes the index on as it is
         index = _entry_index(index)
+    is_number = isinstance(value, _SCALAR_OR_LIST_TYPES)
+    may_skip = None  # known from the first entry that can be non-tensor data
     # perf: read the entries from the dict of a TensorDict, and cast a number
     # once per dtype. is_compiling() before the type of the number: compiled
     # code gets no new guard
@@ -3534,19 +3535,41 @@ def _set_at_each_key(td: TensorDictBase, value: Any, index: IndexType) -> None:
     if eager and type(value) in (int, float, bool) and not _is_jit_tracing():
         casts = {}
     for key in td._tensordict if eager else td.keys():
-        if casts is not None:
-            leaf = td._tensordict[key]
-            if type(leaf) is Tensor and leaf.is_cpu:
-                cast = casts.get(leaf.dtype)
-                if cast is None:
-                    cast = casts[leaf.dtype] = _cast_scalar(value, leaf)
-                leaf[index] = cast
-                continue
-        if skip_non_tensor and _is_non_tensor(td.entry_class(key)):
+        leaf = td._tensordict[key] if eager else None
+        if casts is not None and type(leaf) is Tensor and leaf.is_cpu:
+            cast = casts.get(leaf.dtype)
+            if cast is None:
+                cast = casts[leaf.dtype] = _cast_scalar(value, leaf)
+            leaf[index] = cast
             continue
-        td._set_at_str(
-            key, value, index, validated=False, non_blocking=False, index_read=True
-        )
+        if not eager or _is_non_tensor(type(leaf)):
+            if may_skip is None:
+                # eager: the entry is non-tensor data
+                may_skip = eager or (
+                    (is_number or not is_compiling()) and td._has_non_tensor
+                )
+                if may_skip:
+                    stored = value
+                    if isinstance(value, (list, tuple, np.ndarray)):
+                        # a list of strings, for instance, is stored as
+                        # non-tensor data. Not in a helper: Dynamo can compile
+                        # one on its own
+                        stored = td._validate_value(value, check_shape=False)
+                    may_skip = isinstance(
+                        stored, (Tensor, *_SCALAR_TYPES, complex, np.complexfloating)
+                    )
+            if (
+                may_skip
+                and (eager or _is_non_tensor_entry(td, key))
+                and (is_number or _entry_holds_string(td, key))
+            ):
+                continue
+        if takes_index_read:
+            td._set_at_str(
+                key, value, index, validated=False, non_blocking=False, index_read=True
+            )
+        else:
+            td.set_at_(key, value, index)
 
 
 def _empty_misfit(
@@ -3648,15 +3671,54 @@ def _filter_empty(td: TensorDictBase) -> bool:
     return not kept and td.is_empty()
 
 
-def _is_numeric(td: TensorDictBase, value: Any) -> bool:
-    """Whether the list or number ``value`` becomes a tensor in ``td``, which is not shared nor a memmap."""
-    if td._is_shared or td._is_memmap:
-        # these refuse to write a number into a non-tensor entry
-        return False
-    if isinstance(value, list):
-        # a list of strings, for instance, is stored as non-tensor data
-        return not is_tensor_collection(td._validate_value(value, check_shape=False))
-    return True
+def _is_non_tensor_entry(td: Any, key: str) -> bool:
+    """Whether the entry ``key`` of ``td`` is non-tensor data, in each member of a lazy stack."""
+    # not entry_class() of a stack: it raises if a member is a lazy stack that
+    # holds a tensor and non-tensor data under the key
+    members = td._members_as_lists()
+    if members is not None:
+        return all(_is_non_tensor_entry(member, key) for member in members)
+    entry_class = td.entry_class(key)
+    if _is_tensor_collection(entry_class) and not _is_non_tensor(entry_class):
+        # that of a view is the class of the view
+        entry_class = type(td._get_str(key, NO_DEFAULT))
+    return _is_non_tensor(entry_class)
+
+
+def _entry_holds_string(td: Any, key: str) -> bool:
+    """Whether a row of the non-tensor entry ``key`` of ``td`` holds a ``str`` or ``bytes``."""
+    # not the stack of the members' entries: a locked lazy stack caches it, and
+    # the write into the members that follows would not clear it
+    members = td._members_as_lists()
+    if members is None:
+        return _holds_string(td._get_str(key, NO_DEFAULT))
+    return any(_entry_holds_string(member, key) for member in members)
+
+
+def _holds_string(entry: Any) -> bool:
+    """Whether a row of the non-tensor data ``entry`` holds a ``str`` or ``bytes``."""
+    if _is_tensorclass(type(entry)):
+        return isinstance(entry.data, (str, bytes))
+    if not _is_tensor_collection(type(entry)):
+        # a TensorDictStore gives the value itself
+        return isinstance(entry, (str, bytes))
+    # perf: the value of a row is read directly, unless shared memory wraps it,
+    # and its type is looked at once
+    others = _NUMBER_TYPES
+    for row in entry.tensordicts:
+        fields = getattr(row, "_non_tensordict", None)
+        value = NO_DEFAULT if fields is None else fields.get("data", NO_DEFAULT)
+        cls = type(value)
+        if cls in others:
+            continue
+        if value is NO_DEFAULT or issubclass(cls, SynchronizedBase):
+            if _holds_string(row):
+                return True
+        elif issubclass(cls, (str, bytes)):
+            return True
+        else:
+            others = others | {cls}
+    return False
 
 
 def _members_hold_leaf(members: list[TensorDictBase]) -> bool:
@@ -5593,9 +5655,9 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
     _is_locked: bool = False
     _is_shared: bool = False
     _is_memmap: bool = False
-    # whether td[index] = value leaves the non-tensor entries unchanged for a
-    # number or a list of numbers (gh-2522)
-    _set_at_each_key_skips_non_tensor: bool = False
+    # whether _set_at_str takes the keyword index_read, with which
+    # td[index] = value writes its entries
+    _set_at_str_takes_index_read: bool = False
     _cache: dict | None = None
     _is_non_tensor: bool = False
     _memmap_prefix = None
@@ -5966,8 +6028,12 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
 
         A number or a list of numbers written at an index, as in
         ``td[mask] = 0``, goes into every tensor entry, and leaves the
-        non-tensor entries unchanged (since TensorDict 0.17). To write it into
-        a non-tensor entry, use :meth:`set_at_`.
+        non-tensor entries unchanged (since TensorDict 0.17). A tensor goes
+        into the non-tensor entries too, except those that hold a string (a
+        ``str`` or ``bytes``) in any row, which stay unchanged as a whole. A
+        row with a list or a dict of strings does not count. Compiled code can
+        write a tensor over the strings. To write a value into one non-tensor
+        entry, use :meth:`set_at_`.
 
         On a dense :class:`~tensordict.TensorDict`, when ``td[index] = src``
         brings a new non-tensor key, a :class:`~tensordict.NonTensorData`
