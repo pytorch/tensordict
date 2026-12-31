@@ -3018,50 +3018,25 @@ def _scalar_annotation_types(type_hint: Any) -> tuple[type, ...] | None:
     return tuple(types) or None
 
 
-def _warn_scalar_field(cls: type, key: str, value: Any) -> None:
-    """Warns that ``value``, given to the int, float or bool field ``key``, becomes a 0-d tensor today."""
-    warnings.warn(
-        f"The {type(value).__name__} given to the field {key!r} of "
-        f"{cls.__name__} is stored as a 0-d tensor today. Starting with "
-        "TensorDict 0.18, the default will change to "
-        "keeping the Python value of fields annotated int/float/bool, as "
-        "NonTensorData. Annotate the field torch.Tensor to keep the tensor, or "
-        "use the nocast class option to keep the Python value now.",
-        FutureWarning,
-        stacklevel=_user_stacklevel(),
-    )
-
-
-def _tensor_over_non_tensor(td, key: str, value: Any, non_blocking: bool) -> Any:
-    """``value``, a number, as a 0-d tensor if the entry ``key`` of ``td`` is a ``NonTensorData``.
-
-    ``td`` would keep the number as non-tensor data, which ``update_``,
-    ``torch.stack`` and state dicts do not mix with the 0-d tensor that a new
-    instance holds.
-    """
-    dest = td._get_str(key, None)
-    if is_non_tensor(dest) and is_tensorclass(dest):
-        return td._validate_value(value, non_blocking=non_blocking, key=key)
-    return value
-
-
 def _number_over_non_tensor(self, key: Any, value: Any, non_blocking=False) -> Any:
-    """``value``, or the 0-d tensor that ``setattr`` stores if it is a number written over the ``NonTensorData`` of a scalar field."""
+    """``value``, or its 0-d tensor if it is a number written over the ``NonTensorData`` of an int, float or bool field.
+
+    With an empty batch size, these fields hold numbers as 0-d tensors. The
+    tensordict would keep a number written over a ``NonTensorData``, such as
+    one row of a batch, as non-tensor data, which ``update_``, ``torch.stack``
+    and state dicts do not mix with the tensor of a new instance.
+    """
     cls = type(self)
     td = self._tensordict
     if (
-        type(value) is Tensor
-        or key not in cls._scalar_fields
-        or not isinstance(value, _td_base._SCALAR_TYPES)
-        or cls._nocast
-        or cls._autocast
-        or td.batch_dims
+        key in cls._scalar_fields
+        and isinstance(value, _td_base._SCALAR_TYPES)
+        and not (cls._nocast or cls._autocast or td.batch_dims)
+        and is_non_tensor(dest := td._get_str(key, None))
+        and is_tensorclass(dest)
     ):
-        return value
-    result = _tensor_over_non_tensor(td, key, value, non_blocking)
-    if result is not value and not is_dynamo_compiling():
-        _warn_scalar_field(cls, key, value)
-    return result
+        return td._validate_value(value, non_blocking=non_blocking, key=key)
+    return value
 
 
 def _set_tensorclass_type_hints(cls: type, type_hints: dict[str, Any]) -> None:
@@ -4525,7 +4500,6 @@ def _wrap_td_method(
             wrapped_func.__doc__ = doc
             return wrapped_func
         if funcname == "replace":
-            td_replace = wrapped_func
 
             def wrapped_func(self, *args, **kwargs):
                 scalar_fields = type(self)._scalar_fields
@@ -4541,7 +4515,9 @@ def _wrap_td_method(
                             kwargs[key] = _number_over_non_tensor(
                                 self, key, kwargs[key]
                             )
-                return td_replace(self, *args, **kwargs)
+                td = self._tensordict
+                result = td.replace(*args, **kwargs)
+                return self if result is td else deliver_result(self, result, {})
 
             wrapped_func.__doc__ = doc
             return wrapped_func
@@ -5832,27 +5808,12 @@ def _set(
             return set_tensor()
         elif not cls._nocast and issubclass(value_type, (int, float, bool, np.ndarray)):
             scalar_types = cls._scalar_fields.get(key)
-            if (
-                scalar_types is not None
-                and not self_is_non_tensor
-                and issubclass(value_type, (int, float))
-            ):
-                number = value
-                if self._tensordict.batch_dims:
-                    # A 0-d tensor would not fit the batch size and raise:
-                    # keep the Python value, as all batch sizes will from 0.18.
-                    # A write in place still raises the batch-size mismatch.
-                    if not inplace and isinstance(number, scalar_types):
-                        return set_tensor(non_tensor=True)
-                else:
-                    if not inplace:
-                        value = _tensor_over_non_tensor(
-                            self._tensordict, key, number, non_blocking
-                        )
-                    if (
-                        value is not number or isinstance(number, scalar_types)
-                    ) and not is_dynamo_compiling():
-                        _warn_scalar_field(cls, key, number)
+            if scalar_types is not None and not self_is_non_tensor and not inplace:
+                if self._tensordict.batch_dims and isinstance(value, scalar_types):
+                    # A 0-d tensor would not fit the batch size and raise: keep
+                    # the Python value. A write in place still raises.
+                    return set_tensor(non_tensor=True)
+                value = _number_over_non_tensor(self, key, value, non_blocking)
             return set_tensor(value=value)
         elif issubclass(value_type, list):
             # set() will take care of casting to non tensor
@@ -5966,12 +5927,7 @@ def _set_tuple(
     non_blocking: bool = False,
 ):
     # BEST_ATTEMPT_INPLACE has no truth value
-    if (
-        inplace is False
-        and not validated
-        and len(key) == 1
-        and not self._tensordict.is_locked
-    ):
+    if inplace is False and len(key) == 1 and not self._tensordict.is_locked:
         value = _number_over_non_tensor(self, key[0], value, non_blocking)
     self._tensordict._set_tuple(
         key, value, inplace=inplace, validated=validated, non_blocking=non_blocking
@@ -7143,11 +7099,10 @@ class TensorClass(TensorCollection, metaclass=_TensorClassMeta):
           tensor(1)
 
       A Python scalar given to a field annotated ``int``, ``float`` or
-      ``bool`` (or an optional or union of these) is cast too, with a
-      ``FutureWarning``. Starting with TensorDict 0.18, the default will
-      change to keeping the Python value of fields annotated int/float/bool,
-      as :class:`~tensordict.NonTensorData`. With a non-empty batch size,
-      where a 0-d tensor does not fit, the value is kept already.
+      ``bool`` (or an optional or union of these) is cast too when the batch
+      size is empty, so that a stack of instances holds a tensor. With a
+      non-empty batch size, where a 0-d tensor does not fit, the Python value
+      is stored as :class:`~tensordict.NonTensorData`.
 
     - ``autocast``: when a field is set, the value is converted to the
       annotated type. For example, an ``int`` field set to
