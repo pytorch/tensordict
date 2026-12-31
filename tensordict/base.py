@@ -14049,7 +14049,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             if type(item) is _TENSORDICT_TYPE:
                 # the mask is checked; a subclass may override masked_fill_
                 item._masked_fill_(mask_expand, value)
-            else:
+            elif not _is_non_tensor(type(item)):
                 item.masked_fill_(mask_expand, value)
         return self
 

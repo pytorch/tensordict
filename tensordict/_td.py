@@ -4529,7 +4529,9 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
         if _has_packed(self._source):
             raise NotImplementedError(_NO_PACKED_VIEW)
         for key, item in self.items():
-            self.set_(key, item.masked_fill(expand_as_right(mask, item), value))
+            mask_expand = expand_as_right(mask, item)
+            if not _is_non_tensor(type(item)):
+                self.set_(key, item.masked_fill(mask_expand, value))
         return self
 
     def _memmap_(
