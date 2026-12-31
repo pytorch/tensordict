@@ -5376,11 +5376,11 @@ def test_locked_file_given_batch_size_groups_read_later(tmp_path):
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
-def test_locked_file_threads_read_one_group(tmp_path, monkeypatch):
-    # since #4290: of two threads that first read a group of a locked file, each
-    # got a tensordict of its own, and unlock_() reaches only one of them
+def test_file_threads_read_one_group(tmp_path, monkeypatch):
+    # since #4290: of two threads that first read a group, each got a tensordict
+    # of its own, and lock_() reaches only one of them
     _three_groups([]).to_h5(tmp_path / "file.h5").close()
-    file = PersistentTensorDict.from_h5(tmp_path / "file.h5", mode="r+").lock_()
+    file = PersistentTensorDict.from_h5(tmp_path / "file.h5", mode="r+")
     read_size = PersistentTensorDict._nested_batch_size_from_attrs
     other = []
 
@@ -5395,9 +5395,38 @@ def test_locked_file_threads_read_one_group(tmp_path, monkeypatch):
     )
     group = file["a"]
     assert other[0] is group
-    file.unlock_()
-    assert not group.is_locked
+    file.lock_()
+    assert group.is_locked
     file.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("keys", [("a",), ("a", "b", "c")])
+def test_locked_file_first_read_compiled(tmp_path, keys):
+    # since #4290, from_h5 reads no group of a file with batch size []: a
+    # compiled function that first read one of a locked file raised in a later
+    # call
+    _three_groups([]).to_h5(tmp_path / "file.h5").close()
+    file = PersistentTensorDict.from_h5(tmp_path / "file.h5", mode="r+").lock_()
+
+    def read(file, value):
+        for key in keys:
+            file = file[key]
+        return file["x"] + value
+
+    compiled = torch.compile(read, backend="eager")
+    for value in range(3):
+        assert (compiled(file, torch.tensor(float(value))) == value).all()
+    file.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_lock_closed_file(tmp_path):
+    _three_groups([]).to_h5(tmp_path / "file.h5").close()
+    file = PersistentTensorDict.from_h5(tmp_path / "file.h5", mode="r+").lock_()
+    with file.unlock_():
+        file.close()
+    assert file.is_locked
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
