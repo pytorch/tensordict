@@ -3669,7 +3669,6 @@ def _filter_empty(td: TensorDictBase) -> bool:
 
 def _is_non_tensor_entry(td: Any, key: str) -> bool:
     """Whether the entry ``key`` of ``td`` is non-tensor data, in each member of a lazy stack."""
-    td = _unwrap_params(td)
     # not entry_class() of a stack: it raises if a member is a lazy stack that
     # holds a tensor and non-tensor data under the key
     members = td._members_as_lists()
@@ -3684,7 +3683,6 @@ def _is_non_tensor_entry(td: Any, key: str) -> bool:
 
 def _entry_holds_string(td: Any, key: str) -> bool:
     """Whether a row of the non-tensor entry ``key`` of ``td`` holds a ``str`` or ``bytes``."""
-    td = _unwrap_params(td)
     # not the stack of the members' entries: a locked lazy stack caches it, and
     # the write into the members that follows would not clear it
     members = td._members_as_lists()

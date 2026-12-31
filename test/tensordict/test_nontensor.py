@@ -134,6 +134,11 @@ class _Data(TensorClass):
     data: Any
 
 
+class _Rows(TensorClass):
+    x: torch.Tensor
+    s: Any
+
+
 @tensorclass
 class _NonTensorDataWithExtra(NonTensorData):
     extra: Any = None
@@ -1558,15 +1563,17 @@ class TestNonTensorData:
         assert kept[0].get("s").tolist() == ["a", "b", "c"]
         assert kept[1]["s"].tolist() == [1.0] * 3
 
-    def test_setitem_tensor_locked_lazy_stack_of_lazy_stacks_reads_new_rows(self):
-        # nor the cache of the stacks inside
+    @pytest.mark.parametrize("wrap", [False, True])
+    def test_setitem_tensor_locked_lazy_stack_of_lazy_stacks_reads_new_rows(self, wrap):
+        # nor the cache of the stacks inside, also where a tensorclass holds them
         def make():
-            return lazy_stack(
+            stack = lazy_stack(
                 [
                     TensorDict(x=torch.ones(3), s=NonTensorStack(1, 2, 3)),
                     TensorDict(x=torch.ones(3), s=NonTensorStack(4, 5, 6)),
                 ]
             )
+            return _Rows._from_tensordict(stack) if wrap else stack
 
         td = lazy_stack([make(), make()]).lock_()
         td[0] = torch.tensor(0)
