@@ -56,6 +56,7 @@ from tensordict.base import (
 from tensordict.memmap import MemoryMappedTensor
 from tensordict.persistent import PersistentTensorDict
 from tensordict.store import TensorDictStore
+from tensordict.tensorclass import _from_shared_nontensor
 from tensordict.utils import (
     _BufferLegacy,
     _erase_cache_first,
@@ -465,6 +466,24 @@ def _flat_keys(td):
             kind = "leaf"
         keys.add((".".join(key), kind))
     return keys
+
+
+def _unwrap_shared_values(state_dict, metadata, td):
+    # The state dict of shared data holds the multiprocessing wrappers of its
+    # non-tensor values: give the entries of td that are not shared the values.
+    metadata = dict(metadata)
+    for key, meta in metadata.items():
+        if isinstance(meta, dict) and "_non_tensor" in meta:
+            dest = td.get(tuple(key.split(".")))
+            if not (dest._is_shared or dest._is_memmap):
+                values = {
+                    name: _from_shared_nontensor(value)
+                    for name, value in meta["_non_tensor"].items()
+                }
+                metadata[key] = {**meta, "_non_tensor": values}
+    state_dict = collections.OrderedDict(state_dict)
+    state_dict._metadata = metadata
+    return state_dict
 
 
 def _reads_copies(td):
@@ -1888,6 +1907,7 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
             # entries themselves (#3540). The keys match, so strict has nothing
             # left to check, but a tensorclass would refuse its own string field
             # when the state dict holds it as an entry of a tensordict.
+            state_dict = _unwrap_shared_values(state_dict, _metadata, self._param_td)
             empty = self.data._fast_apply(
                 lambda x: torch.empty_like(x, device="meta"), propagate_lock=True
             )

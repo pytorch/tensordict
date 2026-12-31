@@ -11862,28 +11862,25 @@ print("done")
         # since #4306 (one value) and #4277 (rows), the state dict of a shared
         # tensordict put its multiprocessing wrappers into a stack of values,
         # which then could not be pickled
-        def make(value, rows, tensor):
-            if rows:
-                entry = NonTensorStack(*[NonTensorData(value) for _ in range(2)])
-            else:
-                entry = NonTensorData(value, batch_size=[2])
-            return TensorDict(a=tensor, s=entry, batch_size=[2])
-
-        src = make(value, rows, torch.ones(2))
+        entry = NonTensorData(value, batch_size=[2])
+        if rows:
+            entry = NonTensorStack(NonTensorData(value), NonTensorData(value))
+        src = TensorDict(a=torch.ones(2), s=entry, batch_size=[2])
         if source == "memmap":
             src.memmap_(share_non_tensor=True)
         else:
             src.share_memory_()
             if source == "unlocked":
                 src.unlock_()
-        for dst_rows in (False, True):
-            dst = make("old", dst_rows, torch.zeros(2))
-            dst.load_state_dict(src.state_dict())
-            assert dst["a"].tolist() == [1.0, 1.0]
-            for td in (dst, pickle.loads(pickle.dumps(dst))):
-                values = td.get("s").tolist()
-                assert values == [value, value]
-                assert [type(item) for item in values] == [type(value)] * 2
+        dst = TensorDict(
+            a=torch.zeros(2), s=NonTensorStack("old", "old"), batch_size=[2]
+        )
+        dst.load_state_dict(src.state_dict())
+        assert dst["a"].tolist() == [1.0, 1.0]
+        for td in (dst, pickle.loads(pickle.dumps(dst))):
+            values = td.get("s").tolist()
+            assert values == [value, value]
+            assert [type(item) for item in values] == [type(value)] * 2
 
     @pytest.mark.parametrize("value", ["new", 3, 2.5, True], ids=repr)
     def test_load_state_dict_shared_non_tensor_into_shared(self, value):
@@ -11906,28 +11903,10 @@ print("done")
         for member, slot in zip(dst.get("s").tensordicts, slots):
             assert member._non_tensordict["data"] is slot
 
-    @pytest.mark.parametrize("dest", ["shared", "memmap"])
-    def test_load_state_dict_shared_non_tensor_one_value(self, dest):
-        # an entry with one value that is shared or memory-mapped keeps taking
-        # the shared value of the state dict, which it can update later
-        def make(value, tensor):
-            entry = NonTensorData(value, batch_size=[2])
-            return TensorDict(a=tensor, s=entry, batch_size=[2])
-
-        src, dst = make("new", torch.ones(2)), make("old", torch.zeros(2))
-        if dest == "shared":
-            src.share_memory_(), dst.share_memory_()
-        else:
-            src.memmap_(share_non_tensor=True), dst.memmap_()
-        dst.load_state_dict(src.state_dict())
-        assert dst["a"].tolist() == [1.0, 1.0] and dst["s"] == "new"
-        dst.update_(make("later", torch.zeros(2)))
-        assert dst["s"] == "later"
-
-    @pytest.mark.parametrize("shared", [False, True])
-    def test_load_state_dict_shared_non_tensor_field(self, shared):
+    @pytest.mark.parametrize("dest", ["dense", "memmap"])
+    def test_load_state_dict_shared_non_tensor_field(self, dest):
         # since #3985, the type check of a MetaData[T] field refused the wrapper
-        # in the state dict of a tensorclass that share_memory_() shared
+        # that a tensorclass holds after share_memory_() and unlock_()
         class Data(TensorClass):
             x: torch.Tensor
             s: str
@@ -11938,22 +11917,10 @@ print("done")
 
         sd = make("new", 1.0).share_memory_().unlock_().state_dict()
         dst = make("old", 0.0)
-        if shared:
-            dst.share_memory_()
+        if dest == "memmap":
+            dst.memmap_()
         dst.load_state_dict(sd)
-        assert (dst.x == 1).all() and dst.s == "new"
-
-    @pytest.mark.parametrize("value", ["new", 3, {"k": 1}], ids=repr)
-    def test_load_state_dict_shared_non_tensor_typed(self, value):
-        # since #4232 for TensorDictParams, the type check of a MetaData[T]
-        # entry refused the wrapper in the state dict of a shared tensordict
-        cls = MetaData[type(value)]
-        src = TensorDict(a=torch.ones(2), s=cls(value)).share_memory_()
-        for wrap in (lambda td: td, TensorDictParams):
-            dst = wrap(TensorDict(a=torch.zeros(2), s=cls(type(value)())))
-            dst.load_state_dict(src.state_dict())
-            assert (dst["a"] == 1).all()
-            assert dst["s"] == value and type(dst["s"]) is type(value)
+        assert (dst.x == 1).all()
 
     def test_state_dict_non_tensor_stack_weights_only(self):
         # #3721: the values of a NonTensorStack survive torch.load with

@@ -45,6 +45,7 @@ from tensordict import (
     is_tensor_collection,
     lazy_stack,
     MemoryMappedTensor,
+    MetaData,
     NonTensorData,
     NonTensorStack,
     PersistentTensorDict,
@@ -9326,6 +9327,44 @@ class TestTensorDictParams:
         params.load_state_dict(sd, strict=strict, assign=assign)
         assert (params["d"].x == 1).all()
         assert params["d"].get("s").tolist() == ["a", "b"]
+
+    @pytest.mark.parametrize("entry", [NonTensorData, MetaData, MetaData[str]])
+    @pytest.mark.parametrize("source", ["shared", "unlocked"])
+    def test_load_state_dict_shared_non_tensor(self, source, entry):
+        # since #4232, the parameters took the multiprocessing wrapper of the
+        # string from the state dict of a shared tensordict, and could not be
+        # pickled. MetaData[str] raised a TypeError.
+        def make(value, text):
+            sub = TensorDict(v=torch.full((2,), value), t=entry(text))
+            return TensorDict(w=torch.full((2,), value), s=entry(text), sub=sub)
+
+        params = TensorDictParams(make(0.0, "old"))
+        src = make(1.0, "new").share_memory_()
+        if source == "unlocked":
+            src.unlock_()
+        params.load_state_dict(src.state_dict())
+        for td in (params, pickle.loads(pickle.dumps(params))):
+            assert all((leaf == 1).all() for leaf in td.values(True, True))
+            assert td["s"] == td["sub", "t"] == "new"
+
+    @pytest.mark.parametrize("dest", ["shared", "memmap"])
+    def test_load_state_dict_shared_non_tensor_into_shared(self, dest):
+        # an entry of the parameters that is shared or memory-mapped keeps taking
+        # the shared value of the state dict, which it can update later
+        def make(value, text):
+            sub = TensorDict(v=torch.full((2,), value), t=text)
+            return TensorDict(w=torch.full((2,), value), s=text, sub=sub)
+
+        td, src = make(0.0, "old"), make(1.0, "new")
+        if dest == "shared":
+            td["sub"].share_memory_(), src.share_memory_()
+        else:
+            td["sub"].memmap_(), src.memmap_(share_non_tensor=True)
+        params = TensorDictParams(td, no_convert=True)
+        params.load_state_dict(src.state_dict())
+        assert params["s"] == params["sub", "t"] == "new"
+        params.update_({("sub", "t"): NonTensorData("later")})
+        assert params["sub", "t"] == "later"
 
     def test_load_state_dict_non_tensor_nested_file(self, tmp_path):
         # #3534: parameters that hold an h5 file take the path that cannot
