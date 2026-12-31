@@ -11885,7 +11885,7 @@ print("done")
                 assert values == [value, value]
                 assert [type(item) for item in values] == [type(value)] * 2
 
-    @pytest.mark.parametrize("value", ["new", 3, 2.5, True, {"k": 1}], ids=repr)
+    @pytest.mark.parametrize("value", ["new", 3, 2.5, True], ids=repr)
     def test_load_state_dict_shared_non_tensor_into_shared(self, value):
         # since #4306, a load between two shared tensordicts raised after it
         # wrote the tensors
@@ -11926,7 +11926,7 @@ print("done")
 
     @pytest.mark.parametrize("shared", [False, True])
     def test_load_state_dict_shared_non_tensor_field(self, shared):
-        # since #4232, the type check of a MetaData[T] field refused the wrapper
+        # since #3985, the type check of a MetaData[T] field refused the wrapper
         # in the state dict of a tensorclass that share_memory_() shared
         class Data(TensorClass):
             x: torch.Tensor

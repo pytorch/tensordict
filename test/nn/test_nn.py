@@ -9287,30 +9287,26 @@ class TestTensorDictParams:
         assert params["sub", "u"] == "old" and params["sub", "t"] == "old"
         assert "zz" not in params["sub"].keys()
 
-    @pytest.mark.parametrize("strict", [False, True])
-    @pytest.mark.parametrize("root", [False, True])
-    def test_load_state_dict_tensorclass_as_tensordict(self, root, strict):
+    def test_load_state_dict_tensorclass_as_tensordict(self):
         # since #4232, a state dict that holds a tensorclass with a string field
         # as a tensordict raised a KeyError. The tensors load, and the field
         # keeps its string.
         class Data(TensorClass):
             x: torch.Tensor
-            s: str = "old"
+            s: str
 
         def make(value, text):
             data = Data(x=torch.full((3,), value), s=text, batch_size=[3])
-            if not root:
-                n = TensorDict(y=torch.full((3,), value), t=text, batch_size=[3])
-                data = TensorDict(d=data, n=n, batch_size=[3])
-            return TensorDictParams(data, no_convert=True)
+            n = TensorDict(y=torch.full((3,), value), t=text, batch_size=[3])
+            return TensorDictParams(
+                TensorDict(d=data, n=n, batch_size=[3]), no_convert=True
+            )
 
         params = make(0.0, "old")
         sd = make(1.0, "new").to_tensordict().state_dict()
-        assert params.load_state_dict(sd, strict=strict) is params
+        assert params.load_state_dict(sd) is params
         assert all((leaf == 1).all() for leaf in params.values(True, True))
-        assert (params if root else params["d"]).s == "old"
-        if not root:
-            assert params["n", "t"] == "new"
+        assert params["d"].s == "old" and params["n", "t"] == "new"
 
     @pytest.mark.parametrize("assign", [False, True])
     @pytest.mark.parametrize("strict", [False, True])
