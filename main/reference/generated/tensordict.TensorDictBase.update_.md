@@ -21,17 +21,15 @@ On a shared or memory-mapped tensordict, a non-tensor value that its
 shared buffer cannot store (for example `None`, or an int where a
 string is shared) is skipped, with a [`UserWarning`](https://docs.python.org/3/builtins/exceptions.html#UserWarning) that names
 its key.
-A [`NonTensorStack`](tensordict.NonTensorStack.html#tensordict.NonTensorStack) of the input writes its rows
-into a [`NonTensorData`](tensordict.NonTensorData.html#tensordict.NonTensorData) entry, as
-`td[:] = input_dict_or_td` does (since TensorDict 0.17). Rows that
-all equal the value of the entry, or that are the items of a list that
-it holds, leave it as it is. Where the entry cannot take other rows in
-place, such as a [`MetaData`](tensordict.MetaData.html#tensordict.MetaData), an entry of a file, or
-an entry with another number of batch dims than the rows, it is skipped
-with that warning. If the input has no tensor entry in common with the
-tensordict, such rows raise an error.
-Compiled code does not write such rows: the entry keeps its old value,
-without a warning.
+A [`NonTensorData`](tensordict.NonTensorData.html#tensordict.NonTensorData) entry, which holds one value for
+the whole batch, keeps its value where the input has a
+[`NonTensorStack`](tensordict.NonTensorStack.html#tensordict.NonTensorStack), which holds one value per row. Since
+TensorDict 0.17, a [`UserWarning`](https://docs.python.org/3/builtins/exceptions.html#UserWarning) names such entries, unless the
+rows all equal the value or are the items of a list that it holds.
+To store the rows, call `td.set(key, value)` or write
+`td[:] = input_dict_or_td` (not on a file). With `keys_to_update`, or
+if the input has no tensor entry in common with the tensordict, such
+rows raise an error. Compiled code does not warn.
 
 Parameters:
 
