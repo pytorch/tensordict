@@ -5368,6 +5368,29 @@ class TestNonTensorData:
             row.load_state_dict(TensorDict(s=value).share_memory_().state_dict())
         assert [row["s"] for row in rows] == ["a", "b"]
 
+    @pytest.mark.parametrize(
+        "value", [None, b"n", (1, 2), np.float32(1)], ids=lambda v: type(v).__name__
+    )
+    @pytest.mark.parametrize(
+        "rows, src_rows", [("lazy", "stack"), ("lazy", "one"), ("stack", "stack")]
+    )
+    def test_load_state_dict_same_value_into_shared(self, value, rows, src_rows):
+        # since #4277 and #4306, a load into rows in shared memory writes them, and
+        # raised for the value that they had: shared memory can't store it
+        def make(fill, value, rows):
+            entry = NonTensorData(value, batch_size=[3])
+            if rows == "stack":
+                entry = NonTensorStack(*[NonTensorData(value) for _ in range(3)])
+            td = TensorDict(a=torch.full((3,), fill), s=entry, batch_size=[3])
+            return lazy_stack(list(td.unbind(0))) if rows == "lazy" else td
+
+        dst = make(0.0, value, rows).share_memory_()
+        dst.load_state_dict(make(1.0, value, src_rows).state_dict())
+        assert (dst["a"] == 1).all()
+        assert [row["s"] for row in dst.unbind(0)] == [value] * 3
+        with pytest.raises((NotImplementedError, RuntimeError)):
+            dst.load_state_dict(make(1.0, (3, 4), src_rows).state_dict())
+
     def test_shared_list_and_dict_read_in_one_request(self, monkeypatch):
         # #4384: one request for each item took 2 ms for 100 items, and another
         # process could write in between
@@ -6806,6 +6829,26 @@ os.kill(os.getpid(), signal.SIGKILL)
 
         stack = lazy_stack([TensorDict(data=s, x=torch.ones(3)) for s in "ab"])
         assert (torch.vmap(func)(stack) == 2).all()
+
+    @pytest.mark.parametrize("batch_size", [[0], [2, 0]])
+    @pytest.mark.parametrize("rows_first", [False, True])
+    def test_maybe_dense_stack_without_rows(self, batch_size, rows_first):
+        # a NonTensorStack without rows has no first row to read, and no data
+        rows = NonTensorStack()
+        if len(batch_size) == 2:
+            rows = NonTensorStack(rows, NonTensorStack())
+        assert list(rows.batch_size) == batch_size
+        items = [
+            TensorDict(s=TensorDict(batch_size=batch_size), batch_size=batch_size),
+            TensorDict(s=rows, batch_size=batch_size),
+        ]
+        if rows_first:
+            items.reverse()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            stack = LazyStackedTensorDict.maybe_dense_stack(items)
+        assert list(stack.batch_size) == [2, *batch_size]
+        assert "s" in stack.keys()
 
     @pytest.mark.parametrize("nested", [False, True])
     @pytest.mark.parametrize(

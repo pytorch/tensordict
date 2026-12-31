@@ -14077,8 +14077,11 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             if type(item) is _TENSORDICT_TYPE:
                 # the mask is checked; a subclass may override masked_fill_
                 item._masked_fill_(mask_expand, value)
-            elif is_compiling() or not _has_nothing_to_fill(item):
-                # is_compiling() first: compiled code gets no new guard
+            elif (
+                # perf: Tensor first. is_compiling() before the last check:
+                # compiled code gets no new guard
+                type(item) is Tensor or is_compiling() or not _has_nothing_to_fill(item)
+            ):
                 item.masked_fill_(mask_expand, value)
         return self
 
