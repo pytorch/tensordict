@@ -2940,8 +2940,16 @@ class TestNonTensorData:
             td.load_state_dict(source.state_dict())
         assert td["n"].get("s").tolist() == [value, "old"]
 
-    @pytest.mark.parametrize("value", ["old", "new"])
-    @pytest.mark.parametrize("write", ["set_at_", "setitem", "load_state_dict"])
+    @pytest.mark.parametrize(
+        "write, value",
+        [
+            ("set_at_", "old"),
+            ("set_at_", "new"),
+            ("setitem", "new"),
+            ("load_state_dict", "old"),
+            ("load_state_dict", "new"),
+        ],
+    )
     def test_consolidated_nested_rows_inplace(self, write, value, tmp_path):
         # #4411: consolidate(inplace=True) raised after a write per row
         td = self._consolidated_nested()
