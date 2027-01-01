@@ -10179,6 +10179,27 @@ def _shared_scalar_value(nontensor):
         return nontensor
 
 
+def _own_values(entry):
+    """The non-tensor ``entry``, or a new one with the values that it keeps in shared memory.
+
+    Reads strings and numbers without their locks, which a killed process never
+    releases.
+    """
+    if isinstance(entry, LazyStackedTensorDict):
+        rows = [_own_values(row) for row in entry.tensordicts]
+        if all(new is old for new, old in zip(rows, entry.tensordicts)):
+            return entry
+        return NonTensorStack(*rows, stack_dim=entry.stack_dim)
+    data = entry._non_tensordict.get("data")
+    if not isinstance(data, _SHARED_VALUE_TYPES):
+        return entry
+    if isinstance(data, _SHARED_SCALAR_TYPES):
+        value = _shared_scalar_value(data)
+    else:
+        value = _from_shared_nontensor(data)
+    return NonTensorData(value, batch_size=entry.batch_size)
+
+
 def _holds_shared_value(nontensor, value) -> bool:
     """Whether ``value`` is the value in shared memory of ``nontensor``, as a result without the shared mark holds it (#4039)."""
     if type(value) not in _SCALAR_TYPES or not isinstance(

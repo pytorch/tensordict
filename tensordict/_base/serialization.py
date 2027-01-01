@@ -2297,9 +2297,10 @@ class _Serialization:
         else:
             return
         from tensordict.persistent import _exactly_equal
-        from tensordict.tensorclass import _check_equal
+        from tensordict.tensorclass import _check_equal, _own_values
 
         try:
+            old, new = _own_values(old), _own_values(new)
             try:
                 old, new = old.data, new.data
             except (AttributeError, IndexError):

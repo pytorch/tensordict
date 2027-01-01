@@ -25,6 +25,7 @@ import time
 import warnings
 import weakref
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from copy import copy as shallow_copy, deepcopy
 from dataclasses import dataclass
 from multiprocessing.managers import BaseProxy, SyncManager
@@ -3296,6 +3297,43 @@ class TestNonTensorData:
         assert (td["n", "x"] == 2).all()
         assert pickle.loads(pickle.dumps(td))["n", "s"].tolist() == ["a", "b"]
 
+    @pytest.mark.parametrize("shared", ["out", "rows", "one_row"])
+    @pytest.mark.parametrize(
+        "old, new",
+        [("a", "b"), (1, 2), ({"v": 1}, {"v": 2})],
+        ids=["str", "int", "dict"],
+    )
+    def test_consolidated_stack_out_shared(self, shared, old, new):
+        # #4410: the comparison of old and new values in shared memory doesn't wait
+        # for a lock that a killed process holds. Equal values keep the record
+        def make(value):
+            s = NonTensorStack(NonTensorData(value), NonTensorData(value))
+            n = TensorDict(s=s, x=torch.zeros(2), batch_size=[2])
+            return TensorDict(n=n, batch_size=[2])
+
+        for value in (old, new):
+            td, rows = make(old), list(make(value).unbind(0))
+            if shared == "out":
+                td.get("n").get("s").share_memory_()
+            for row in {"out": [], "rows": rows, "one_row": rows[1:]}[shared]:
+                row.share_memory_()
+            td = td.consolidate()
+            holder = (
+                td.get("n").get("s")[0] if shared == "out" else rows[1]["n"].get("s")
+            )
+            data = holder._non_tensordict["data"]
+            assert isinstance(data, (SynchronizedBase, BaseProxy))
+            lock = data.get_lock() if isinstance(data, SynchronizedBase) else None
+            writer = threading.Thread(
+                target=torch.stack, args=(rows, 0), kwargs={"out": td}, daemon=True
+            )
+            with lock or nullcontext():
+                writer.start()
+                writer.join(60)
+                assert not writer.is_alive()
+            assert td.is_consolidated() is (value is old)
+            assert td["n", "s"].tolist() == [value, value]
+
     @pytest.mark.slow
     def test_consolidated_stack_out_spawn(self):
         # #4410: a process that got td as an argument read the old strings
@@ -3354,6 +3392,15 @@ class TestNonTensorData:
         params = TensorDictParams(params, no_convert=True)
         params.set_at_(("s", "x"), 3.0, 0)
         assert params._param_td.is_consolidated()
+        # a string of a tensorclass in a tensorclass: only a new one drops the record
+        params = _Rows(x=torch.zeros(2), s=make(0.0, old).s, batch_size=[2])
+        params.s = _Rows(x=torch.zeros(2), s=old, batch_size=[2])
+        params = TensorDictParams(params.consolidate(), no_convert=True)
+        params.set_at_(("s", "x"), 3.0, 0)
+        assert params._param_td.is_consolidated()
+        for strings in (("old", "old"), ("a", "b")):
+            params.set_at_(("s", "s"), NonTensorStack(*strings), slice(None))
+            assert params._param_td.is_consolidated() is (strings == ("old", "old"))
         # no warning about the methods of a tensorclass that holds the string
         params = _Rows(x=torch.zeros(2), s=old, batch_size=[2])
         params = TensorDictParams(params, no_convert=True)

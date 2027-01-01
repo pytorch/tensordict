@@ -423,10 +423,7 @@ def _set_replaced_non_tensor(param_td, data):
     # set_at_ and update_at_ replace a non-tensor leaf of data with a stack
     # instead of writing into it: put the new leaf in param_td (#2740).
     for key, value in data.items(True, True, is_leaf=_is_leaf_nontensor):
-        if not is_non_tensor(value):
-            continue
-        old = param_td.get(key)
-        if value is old:
+        if not is_non_tensor(value) or value is param_td.get(key):
             continue
         key = _unravel_key_to_tuple(key)
         parent = param_td._get_tuple(key[:-1], NO_DEFAULT) if len(key) > 1 else param_td
@@ -434,7 +431,11 @@ def _set_replaced_non_tensor(param_td, data):
             # Its _set_str ignores ignore_lock: write into the tensordict it wraps.
             parent = parent._param_td
         if not is_compiling():
-            _unwrap_tensorclass(parent)._mark_consolidated_stale_if_changed(old, value)
+            td = _unwrap_tensorclass(parent)
+            # get() of a tensorclass gave the value, and not its entry
+            old = td._get_str(key[-1], None)
+            if value is not old:
+                td._mark_consolidated_stale_if_changed(old, value)
         parent._set_str(
             key[-1],
             value,
