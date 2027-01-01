@@ -2783,6 +2783,7 @@ class LazyStackedTensorDict(TensorDictBase):
                                 ]
                             )
             else:
+                all_plain = False
                 for td in tensordicts[1:]:
                     if not is_tensor_collection(td):
                         raise TypeError(
@@ -2791,12 +2792,13 @@ class LazyStackedTensorDict(TensorDictBase):
                         )
                     _bs = td.batch_size
                     _device = td.device
-                    if device != _device and not (
-                        _is_plain_non_tensor(td0) and _is_plain_non_tensor(td)
-                    ):
-                        raise RuntimeError(
-                            f"devices differ, got {device} and {_device}"
-                        )
+                    if device != _device and not all_plain:
+                        # once per stack: an entry can hold many rows
+                        all_plain = all(map(_is_plain_non_tensor, tensordicts))
+                        if not all_plain:
+                            raise RuntimeError(
+                                f"devices differ, got {device} and {_device}"
+                            )
                     if _bs != _batch_size:
                         if strict_shape or len(_bs) != len(_batch_size):
                             raise RuntimeError(

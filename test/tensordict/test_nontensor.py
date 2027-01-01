@@ -2770,8 +2770,8 @@ class TestNonTensorData:
 
     def test_nontensorstack_device_of_entries(self):
         # #4425: the device of a string says nothing about where its data is, so
-        # the entries of a stack can have different ones. An entry that holds a
-        # tensor is checked as the members of any lazy stack.
+        # the entries of a stack can have different ones. If one of them holds a
+        # tensor, at any place, they are checked as the members of any lazy stack.
         stack = NonTensorStack(
             NonTensorStack("a", "b"),
             NonTensorData({"c": 1}, batch_size=[2], device="cpu"),
@@ -2790,7 +2790,12 @@ class TestNonTensorData:
             TensorDict(batch_size=[2]),
         ):
             other = NonTensorData("a", batch_size=[2], device="meta")
-            for entries in ([entry, other], [other, entry]):
+            # has the device of entry
+            same = NonTensorData("b", batch_size=[2], device=entry.device)
+            for entries in (
+                [entry, other],
+                *itertools.permutations([entry, other, same]),
+            ):
                 with pytest.raises(RuntimeError, match="devices differ"):
                     NonTensorStack(*entries)
 
