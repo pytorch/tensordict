@@ -36,8 +36,9 @@ thread.
 returns a [`TensorDictFuture`](tensordict.utils.TensorDictFuture.html#tensordict.utils.TensorDictFuture) while
 the threads write the files. Defaults to `False`.
 - **share_non_tensor** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, non-tensor data is
-shared between the processes of the node. Defaults to
-`False`.
+shared between the processes of the node. Keep a reference to
+the result while other processes use it (see
+[`memmap()`](tensordict.TensorDictBase.memmap.html#tensordict.TensorDictBase.memmap)). Defaults to `False`.
 - **robust_key** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, keys are percent-encoded
 in file names, so that every file stays inside `prefix`.
 Defaults to `True`.
