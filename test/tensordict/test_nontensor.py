@@ -2919,6 +2919,106 @@ class TestNonTensorData:
             process.join()
         assert (td["n", "x"] == 2).all()
 
+    @staticmethod
+    def _consolidated_nested():
+        n = TensorDict(
+            x=torch.zeros(2), s=NonTensorData("old", batch_size=[2]), batch_size=[2]
+        )
+        td = TensorDict(a=torch.zeros(2), n=n, batch_size=[2])
+        return td.consolidate()
+
+    @staticmethod
+    def _write_nested_rows(td, write, value, last="old"):
+        if write == "set_at_":
+            td.set_at_(("n", "s"), value, 0)
+        elif write == "setitem":
+            rows = NonTensorStack(value, "old")
+            td["n"][:] = TensorDict(s=rows, batch_size=[2])
+        else:
+            source = td.to_tensordict()
+            source["n", "s"] = NonTensorStack(value, "old")
+            td.load_state_dict(source.state_dict())
+        assert td["n"].get("s").tolist() == [value, last]
+
+    @pytest.mark.parametrize(
+        "write, value",
+        [
+            ("set_at_", "old"),
+            ("set_at_", "new"),
+            ("setitem", "new"),
+            ("load_state_dict", "old"),
+            ("load_state_dict", "new"),
+        ],
+    )
+    def test_consolidated_nested_rows_inplace(self, write, value, tmp_path):
+        # #4411: consolidate(inplace=True) and to(device, inplace=True) raised
+        # after a write per row
+        td = self._consolidated_nested()
+        pointer = td["a"].data_ptr()
+        self._write_nested_rows(td, write, value)
+        assert td.consolidate(inplace=True) is td
+        assert td["a"].data_ptr() == pointer
+        # the strings in the record are still old
+        assert not td.is_consolidated()
+        assert pickle.loads(pickle.dumps(td))["n", "s"].tolist() == [value, "old"]
+        with pytest.raises(RuntimeError, match="Cannot modify locked"):
+            td.consolidate(tmp_path / "td.bin", inplace=True)
+        assert td.to("cpu", inplace=True) is td
+        assert (td["a"] == 0).all()
+        copy = pickle.loads(pickle.dumps(td))
+        assert copy["n", "s"].tolist() == [value, "old"]
+        # memmap_ moves the tensors, so the whole record is stale
+        td.memmap_()
+        with pytest.raises(RuntimeError, match="Cannot modify locked"):
+            td.consolidate(inplace=True)
+
+    def test_consolidated_nested_rows_after_set_(self):
+        # a write per row does not undo the mark of set_
+        td = self._consolidated_nested()
+        td.set_(("n", "s"), "new")
+        self._write_nested_rows(td, "set_at_", "newer", last="new")
+        for call in (
+            lambda: td.consolidate(inplace=True),
+            lambda: td.to("cpu", inplace=True),
+        ):
+            with pytest.raises(RuntimeError, match="Cannot modify locked"):
+                call()
+
+    @staticmethod
+    def _add_one(td, queue):
+        td["a"].add_(1)
+        queue.put(td["n"].get("s").tolist())
+
+    @pytest.mark.slow
+    @pytest.mark.parametrize("write", ["set_", "set_at_"])
+    def test_consolidated_write_spawn_file_system(self, write):
+        # #4411: with the file_system sharing strategy, a process that got td
+        # after td.set_ began to share the tensors of its parent. It shares
+        # them after a write per row.
+        td = self._consolidated_nested()
+        if write == "set_":
+            td.set_(("n", "s"), "new")
+        else:
+            td.set_at_(("n", "s"), "new", 0)
+        expected = td["n"].get("s").tolist()
+        ctx = mp.get_context("spawn")
+        queue = ctx.Queue()
+        process = ctx.Process(target=self._add_one, args=(td, queue))
+        strategy = mp.get_sharing_strategy()
+        mp.set_sharing_strategy("file_system")
+        try:
+            process.start()
+        finally:
+            mp.set_sharing_strategy(strategy)
+        try:
+            assert queue.get(timeout=60) == expected
+            process.join(60)
+            assert process.exitcode == 0
+        finally:
+            process.kill()
+            process.join()
+        assert (td["a"] == (write == "set_at_")).all()
+
     def test_consolidated_stack_out_same_string(self):
         # #4375: torch.stack(out=) with the strings that td holds keeps the
         # consolidated record, so a pickled copy shares memory as before
