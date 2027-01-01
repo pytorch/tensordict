@@ -2555,7 +2555,7 @@ class TestNonTensorData:
     @pytest.mark.parametrize("write_to", ["source", "copy"])
     @pytest.mark.parametrize("rows", [False, True], ids=["one_string", "rows"])
     @pytest.mark.parametrize(
-        "kind", ["plain", "nested", "locked", "shared", "lazy", "tensorclass"]
+        "kind", ["plain", "nested", "locked", "memmap", "lazy", "tensorclass"]
     )
     def test_to_tensordict_then_update_strings(self, kind, rows, write_to):
         # #4414: the result of to_tensordict() held the entry of the source, so
@@ -2575,8 +2575,8 @@ class TestNonTensorData:
         expected, expected_new = source.to_dict(), new.to_dict()
         if kind == "locked":
             source.lock_()
-        elif kind == "shared":
-            source.share_memory_()
+        elif kind == "memmap":
+            source.memmap_()
         copy = source.to_tensordict()
         written, other = (source, copy) if write_to == "source" else (copy, source)
         written.update_(new)
@@ -2617,12 +2617,21 @@ class TestNonTensorData:
                 super().__init__(data, **kwargs)
                 object.__setattr__(self, "tag", tag)
 
+        class Slots(NonTensorData):
+            __slots__ = ("slot",)
+
+        class SlotsChild(Slots):
+            __slots__ = ()
+
         class Stack(NonTensorStack):
             def __init__(self, rows, tag):
                 super().__init__(*rows, stack_dim=0)
                 self.tag = tag
 
+        slots = SlotsChild("a", batch_size=[2])
+        object.__setattr__(slots, "slot", "slot")
         td = TensorDict(
+            slots=slots,
             entry=Entry("a", "tag", batch_size=[2]),
             stack=Stack([NonTensorData("a"), NonTensorData("b")], "tag"),
             batch_size=[2],
@@ -2631,6 +2640,7 @@ class TestNonTensorData:
         for key, cls in (("entry", Entry), ("stack", Stack)):
             assert type(copy.get(key)) is cls
             assert copy.get(key).tag == "tag"
+        assert copy.get("slots").slot == "slot"
         td.update_({"entry": "new"})
         assert copy["entry"] == "a"
         assert copy.get("stack").tolist() == ["a", "b"]
@@ -2655,8 +2665,8 @@ class TestNonTensorData:
             assert result.get("name").tolist() == expected
 
     def test_to_tensordict_shared_dict_of_ended_process(self):
-        # #4414: to_tensordict() does not read a shared dict or list. It still
-        # copies the tensors if the process that holds such a value has ended
+        # #4414: to_tensordict() does not read a value in shared memory. It still
+        # copies the tensors if the process that holds a dict or list has ended
         entry = NonTensorData({"b": 1}, batch_size=[2])
         td = TensorDict(x=torch.zeros(2), a=entry, batch_size=[2]).share_memory_()
         with SyncManager() as manager:
@@ -2679,19 +2689,29 @@ class TestNonTensorData:
         entry = entry.tensordicts[0] if rows else entry
         results = []
 
-        def read():
-            results.append(td.to_tensordict().get("v").tolist())
+        def copy():
+            results.append(td.to_tensordict())
 
         with entry._non_tensordict["data"].get_lock():
-            reader = threading.Thread(target=read, daemon=True)
-            reader.start()
-            reader.join(60)
-        assert results == [[value, value]]
+            thread = threading.Thread(target=copy, daemon=True)
+            thread.start()
+            thread.join(60)
+            assert len(results) == 1
+        assert results[0].get("v").tolist() == [value, value]
+
+    def test_to_tensordict_shared_rows_of_several_types(self):
+        # #4414: the rows of a stack are all new, or all the old ones
+        rows = ["a", 1, {"b": 1}, b"c", None]
+        stack = NonTensorStack(*map(NonTensorData, rows))
+        td = TensorDict(v=stack, batch_size=[5]).share_memory_()
+        entry = td.to_tensordict().get("v")
+        assert entry.is_shared()
+        assert entry.tolist() == rows
 
     @pytest.mark.parametrize("share", ["share_memory_", "memmap_"])
     def test_to_tensordict_shared_object_of_user(self, share):
-        # #4414: to_tensordict() raised for an object of the user that is the
-        # value of a MetaData[T], or whose bytes are not a string
+        # #4414: to_tensordict() does not read an object of the user, which can
+        # be the value of a MetaData[T], or hold bytes that are not a string
         number, not_utf8 = mp.Value("i", 3), mp.Array("c", b"\xff\xfe")
         td = TensorDict(
             x=torch.zeros(4),

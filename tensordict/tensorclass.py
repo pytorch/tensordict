@@ -7894,25 +7894,25 @@ class NonTensorDataBase(TensorClass):
         """A new entry that holds the same value, for ``to_tensordict()`` of the tensordict that holds this one.
 
         A write into one of the two entries does not change the other (#4414).
-        The value is not copied. Unlike ``clone(recurse=False)``, this runs no
+        Returns the entry itself if its value is in shared memory. The value
+        is not copied. Unlike ``clone(recurse=False)``, this runs no
         ``__post_init__``, and keeps all the fields that a subclass adds.
         """
-        td = self._tensordict
-        fields = dict(self._non_tensordict)
-        if td._is_shared or td._is_memmap:
-            _own_shared_value(self, fields)
-            if isinstance(fields.get("data"), _SHARED_VALUE_TYPES):
-                # a dict or list that another process holds (#4039), or a shared
-                # object of the user
-                return self
         cls = type(self)
-        if getattr(cls, "__slots__", None):
-            return self  # a subclass with attributes that are not in __dict__
+        fields = dict(self._non_tensordict)
+        if (
+            # another process can write the value, or hold its lock for ever
+            isinstance(fields.get("data"), _SHARED_VALUE_TYPES)
+            # a subclass with attributes that are not in __dict__
+            or cls.__basicsize__ != NonTensorData.__basicsize__
+        ):
+            return self
         result = object.__new__(cls)
         if cls is not NonTensorData:
             # the attributes that a subclass sets besides its fields
             result.__dict__.update(self.__dict__)
-        object.__setattr__(result, "_tensordict", td._clone(recurse=False))
+        td = self._tensordict._clone(recurse=False)
+        object.__setattr__(result, "_tensordict", td)
         object.__setattr__(result, "_non_tensordict", fields)
         return result
 
@@ -9220,8 +9220,11 @@ class NonTensorStack(LazyStackedTensorDict):
             # a subclass can have a constructor of its own, and without rows
             # there is no value to write
             return self
+        rows = [td._new_entry() for td in self.tensordicts]
+        if any(new is old for new, old in zip(rows, self.tensordicts)):
+            return self
         result = NonTensorStack(
-            *[td._new_entry() for td in self.tensordicts],
+            *rows,
             stack_dim=self.stack_dim,
             stack_dim_name=self._td_dim_name,
         )
