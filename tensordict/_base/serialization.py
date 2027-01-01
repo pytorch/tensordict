@@ -761,7 +761,7 @@ def _load_non_tensor_stack(
             stack.lock_()
         if not is_compiling():
             # a lock parent can hold the consolidated record (#4375)
-            td._mark_consolidated_stale()
+            td._mark_consolidated_stale(non_tensor=True)
         td._set_str(key, stack, inplace=False, validated=False, ignore_lock=True)
 
 
@@ -1618,7 +1618,13 @@ class _Serialization:
                 pin_memory=pin_memory,
                 metadata=metadata,
             )
-        if self.is_consolidated() and not (
+        if (
+            self.is_consolidated()
+            # the storage still holds the tensors, and no metadata is written
+            or inplace
+            and filename is None
+            and getattr(self, "_consolidated", {}).get("stale") == "non_tensor"
+        ) and not (
             # A storage that is not pinned is copied into a pinned one, as for
             # a tensordict that is not consolidated. Without an accelerator
             # there is no pinned memory, and self is returned as before. With
@@ -2266,14 +2272,18 @@ class _Serialization:
             "stale", False
         )
 
-    def _mark_consolidated_stale(self):
-        """Marks the consolidated state of self and of its lock parents as stale."""
+    def _mark_consolidated_stale(self, *, non_tensor: bool = False):
+        """Marks the consolidated state of self and of its lock parents as stale.
+
+        With ``non_tensor``, a write per row changed a non-tensor entry only.
+        """
         for td in (self, *(ref() for ref in self._lock_parents_weakrefs)):
             consolidated = getattr(td, "_consolidated", None)
             # An unpickled copy is not locked: "parent" links each level to
             # the consolidated state of the tensordict that holds it.
             while consolidated is not None:
-                consolidated["stale"] = True
+                if not (non_tensor and consolidated.get("stale")):
+                    consolidated["stale"] = "non_tensor" if non_tensor else True
                 consolidated = consolidated.get("parent")
 
     def _update_consolidated_metadata(self) -> None:

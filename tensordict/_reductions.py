@@ -216,7 +216,12 @@ def _reduce_td(data: TensorDict, shared: bool = False):
         # torch.save in the __getstate__ of an argument is not shared.
         consolidated = (
             None
-            if shared and get_spawning_popen() is not None
+            if shared
+            and get_spawning_popen() is not None
+            and (
+                consolidated["stale"] == "non_tensor"
+                or get_sharing_strategy() == "file_descriptor"
+            )
             else data.consolidate(metadata=True)._consolidated
         )
     if consolidated and consolidated["metadata"] is not None:
