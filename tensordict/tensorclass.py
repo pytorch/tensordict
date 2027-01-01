@@ -6313,6 +6313,20 @@ def _grad(self):
     return self._from_tensordict(self._tensordict.grad, dict(self._non_tensordict))
 
 
+class _SharedState(dict):
+    """What ``state_dict`` stores for a shared non-tensor entry: a file or a deep copy of it holds the value (#4421)."""
+
+    __copy__ = dict.copy
+
+    def __deepcopy__(self, memo):
+        return {k: deepcopy(_read_shared_value(v, v), memo) for k, v in self.items()}
+
+    def __reduce__(self):
+        # an OrderedDict, which torch.load(weights_only=True) takes
+        items = ((k, _read_shared_value(v, v)) for k, v in self.items())
+        return collections.OrderedDict, (), None, None, items
+
+
 def _state_dict(
     self, destination=None, prefix="", keep_vars=False, flatten=True
 ) -> dict[str, Any]:
@@ -6352,6 +6366,12 @@ def _state_dict(
     non_tensor = dict(_non_tensordict)
     if not type(self)._is_non_tensor:
         non_tensor.update(dict.fromkeys(_none_fields(self)))
+    elif not is_dynamo_compiling() and (td._is_shared or td._is_memmap):
+        data = non_tensor.get("data")
+        # a MetaData[T] can hold such an object of the user as its value
+        data_type = getattr(type(self), "_data_type", ())
+        if isinstance(data, _SHARED_VALUE_TYPES) and not isinstance(data, data_type):
+            non_tensor = _SharedState(non_tensor)
     non_tensor_stacks = {}
     dotted = False
     for key, item in td.items():
@@ -9357,6 +9377,13 @@ class NonTensorStack(LazyStackedTensorDict):
                     "device": device,
                 }
                 json_serializable = _is_json_serializable(data)
+                if not json_serializable:
+                    # #4422: after unlock_(), the rows are the shared objects
+                    with contextlib.suppress(ConnectionError):
+                        own = _own_shared_rows(data, self.batch_dims)
+                        if own is not data:
+                            data = own
+                            json_serializable = _is_json_serializable(data)
                 if json_serializable:
                     jsondict["data"] = data
                     pickled = None
@@ -10142,6 +10169,37 @@ def _from_shared_nontensor(nontensor):
     return nontensor
 
 
+def _read_shared_value(nontensor, default):
+    """The value of ``nontensor``, or ``default`` if it can't be read, such as when its process has ended."""
+    try:
+        if not isinstance(nontensor, _SHARED_SCALAR_TYPES):
+            return _from_shared_nontensor(nontensor)
+        # A killed process can hold the lock for ever. A plain Lock is taken once
+        if not nontensor.get_lock().acquire(timeout=1):
+            return default
+        try:
+            value = nontensor.get_obj().value
+        finally:
+            nontensor.get_lock().release()
+        is_str = isinstance(nontensor, multiprocessing.sharedctypes.SynchronizedString)
+        return value.decode("utf-8") if is_str else value
+    except (
+        # the bytes are not a string
+        UnicodeDecodeError,
+        # the process that holds the value has ended or dropped it
+        multiprocessing.managers.RemoteError,
+        multiprocessing.AuthenticationError,
+        ConnectionError,
+        EOFError,
+        FileNotFoundError,
+        # this process lacks the class of the value
+        AttributeError,
+        ImportError,
+    ):
+        # not any exception: one that a signal handler raises ends the call
+        return default
+
+
 def _pickles_shared_value(nontensor) -> bool:
     """Whether ``nontensor``, one of ``_SHARED_SCALAR_TYPES``, can be pickled now.
 
@@ -10177,6 +10235,49 @@ def _shared_scalar_value(nontensor):
         return value.decode("utf-8")
     except UnicodeDecodeError:
         return nontensor
+
+
+def _own_shared_rows(rows, depth: int):
+    """``rows``, lists nested ``depth`` deep, with the values of the objects that ``share_memory_()`` made.
+
+    Returns ``rows`` itself if it holds none. Raises a ``ConnectionError`` if a
+    value can't be read, such as when a killed process holds its lock, or the
+    manager has ended or dropped it. A dict or list of another manager can be
+    one of the user, and is not read.
+    """
+    if depth:
+        own = [_own_shared_rows(row, depth - 1) for row in rows]
+        return rows if all(new is old for new, old in zip(own, rows)) else own
+    if not isinstance(rows, _SHARED_VALUE_TYPES):
+        return rows
+    address = getattr(_MP_MANAGER, "address", None)
+    if isinstance(rows, _SHARED_SCALAR_TYPES) or rows._token.address == address:
+        value = _read_shared_value(rows, rows)
+        if value is not rows:
+            return value
+    # the first row that can't be read ends the search: each can take a second
+    raise ConnectionError
+
+
+def _own_values(entry):
+    """The non-tensor ``entry``, or a new one with the values that it keeps in shared memory.
+
+    Reads strings and numbers without their locks, which a killed process never
+    releases.
+    """
+    if isinstance(entry, LazyStackedTensorDict):
+        rows = [_own_values(row) for row in entry.tensordicts]
+        if all(new is old for new, old in zip(rows, entry.tensordicts)):
+            return entry
+        return NonTensorStack(*rows, stack_dim=entry.stack_dim)
+    data = entry._non_tensordict.get("data")
+    if not isinstance(data, _SHARED_VALUE_TYPES):
+        return entry
+    if isinstance(data, _SHARED_SCALAR_TYPES):
+        value = _shared_scalar_value(data)
+    else:
+        value = _from_shared_nontensor(data)
+    return NonTensorData(value, batch_size=entry.batch_size)
 
 
 def _holds_shared_value(nontensor, value) -> bool:

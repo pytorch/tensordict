@@ -47,6 +47,7 @@ from tensordict.base import (
     _register_tensor_class,
     _SELF_NESTING_ERROR,
     _SetMissingEntryError,
+    _unwrap_tensorclass,
     BEST_ATTEMPT_INPLACE,
     CompatibleType,
     NO_DEFAULT,
@@ -429,6 +430,12 @@ def _set_replaced_non_tensor(param_td, data):
         if isinstance(parent, TensorDictParams):
             # Its _set_str ignores ignore_lock: write into the tensordict it wraps.
             parent = parent._param_td
+        if not is_compiling():
+            td = _unwrap_tensorclass(parent)
+            # get() of a tensorclass gave the value, and not its entry
+            old = td._get_str(key[-1], None)
+            if value is not old:
+                td._mark_consolidated_stale_if_changed(old, value)
         parent._set_str(
             key[-1],
             value,

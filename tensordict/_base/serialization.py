@@ -2288,6 +2288,34 @@ class _Serialization:
                     consolidated["stale"] = "non_tensor" if non_tensor else True
                 consolidated = consolidated.get("parent")
 
+    def _mark_consolidated_stale_if_changed(self, old, new):
+        """Marks the consolidated state of the lock parents as stale if the non-tensor entry ``new``, which replaces ``old`` in self, holds other values (#4410)."""
+        for ref in self._lock_parents_weakrefs:
+            parent = ref()
+            if parent is not None and parent.is_consolidated():
+                break
+        else:
+            return
+        from tensordict.persistent import _exactly_equal
+        from tensordict.tensorclass import _check_equal, _own_values
+
+        try:
+            old, new = _own_values(old), _own_values(new)
+            try:
+                old, new = old.data, new.data
+            except (AttributeError, IndexError):
+                # a stack whose rows differ has no data
+                old, new = old.tolist(), new.tolist()
+            same = type(old) is type(new) and (
+                _check_equal(old, new) or _exactly_equal(old, new)
+            )
+        except Exception:
+            # values that can't be compared, such as a dict of sparse tensors,
+            # are not known to be equal
+            same = False
+        if not same:
+            self._mark_consolidated_stale(non_tensor=True)
+
     def _update_consolidated_metadata(self) -> None:
         # pickle, torch.save and send rebuild a consolidated tensordict from
         # the metadata of consolidate(): write the current batch sizes and

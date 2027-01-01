@@ -25,9 +25,11 @@ import time
 import warnings
 import weakref
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from copy import copy as shallow_copy, deepcopy
 from dataclasses import dataclass
-from multiprocessing.managers import BaseProxy, SyncManager
+from multiprocessing.managers import BaseProxy, RemoteError, SyncManager
+from multiprocessing.reduction import ForkingPickler
 from multiprocessing.sharedctypes import SynchronizedBase
 from types import SimpleNamespace
 from typing import Any
@@ -3292,6 +3294,198 @@ class TestNonTensorData:
         assert td.is_consolidated()
         assert pickle.loads(pickle.dumps(td))["n", "s"] == "a"
 
+    @staticmethod
+    def _strings(td, key):
+        value = td.get(key)  # a str if each of the 2 rows holds the same one
+        return [value] * 2 if isinstance(value, str) else value.tolist()
+
+    def _check_consolidated_copies(self, td, key, expected, consolidated):
+        # the pickled and saved copies hold the strings of td. One that is sent
+        # to another process shares the tensors if the record is kept
+        assert td.is_consolidated() is consolidated
+        buffer = io.BytesIO()
+        torch.save(td, buffer)
+        buffer.seek(0)
+        for loaded in (
+            pickle.loads(pickle.dumps(td)),
+            torch.load(buffer, weights_only=False),
+        ):
+            assert self._strings(loaded, key + ("s",)) == expected
+            assert (loaded[key + ("x",)] == td[key + ("x",)]).all()
+        sent = pickle.loads(ForkingPickler.dumps(td))
+        td[key + ("x",)].fill_(7)
+        assert (sent[key + ("x",)] == 7).all().item() is consolidated
+        # the storage still holds the tensors, also if the strings are new
+        assert td.consolidate(inplace=True) is td
+
+    @pytest.mark.parametrize("nested", ["tensordict", "tensorclass"])
+    @pytest.mark.parametrize("old", [("a", "a"), ("a", "b")])
+    @pytest.mark.parametrize("new", [("c", "c"), ("a", "c")])
+    def test_consolidated_stack_out(self, nested, old, new):
+        # #4410: new strings that torch.stack(out=) put in a nested entry were
+        # lost by pickle and torch.save. Equal ones keep the consolidated record
+        def make(x, rows):
+            cls = _Rows if nested == "tensorclass" else TensorDict
+            n = cls(x=torch.full((2,), x), s=NonTensorStack(*rows), batch_size=[2])
+            return TensorDict(m=TensorDict(n=n, batch_size=[2]), batch_size=[2])
+
+        td = make(0.0, old).consolidate()
+        for x, rows in ((1.0, old), (2.0, new)):
+            torch.stack(list(make(x, rows).unbind(0)), 0, out=td)
+            assert self._strings(td, ("m", "n", "s")) == list(rows)
+            assert (td["m", "n", "x"] == x).all()
+            self._check_consolidated_copies(td, ("m", "n"), list(rows), rows is old)
+        # one string for the whole batch, held as one value
+        n = TensorDict(s=NonTensorData("a", batch_size=[2]), batch_size=[2])
+        td = TensorDict(n=n, batch_size=[2]).consolidate()
+        for value in ("a", "c"):
+            rows = TensorDict(n=TensorDict(s=value, batch_size=[2]), batch_size=[2])
+            torch.stack(list(rows.unbind(0)), 0, out=td)
+            assert td.is_consolidated() is (value == "a")
+            loaded = pickle.loads(pickle.dumps(td))
+            assert self._strings(loaded, ("n", "s")) == [value] * 2
+
+    @pytest.mark.parametrize(
+        "value, keeps",
+        [
+            (lambda: float("nan"), True),
+            (lambda: {"v": np.array([1.0, np.nan])}, True),
+            (lambda: {"v": torch.eye(2).to_sparse()}, False),
+            (lambda: [torch.zeros(2, device="meta")], False),
+        ],
+        ids=["nan", "arrays", "sparse", "meta"],
+    )
+    def test_consolidated_stack_out_values(self, value, keeps):
+        # #4410: equal NaN and arrays keep the consolidated record. A tensor that
+        # torch.equal can't compare drops it, and doesn't stop the write halfway
+        def make(x, a, b):
+            s = NonTensorStack(NonTensorData(a), NonTensorData(b))
+            n = TensorDict(s=s, x=torch.full((2,), x), batch_size=[2])
+            return TensorDict(n=n, batch_size=[2])
+
+        td = make(0.0, value(), value()).consolidate()
+        torch.stack(list(make(1.0, value(), value()).unbind(0)), 0, out=td)
+        assert (td["n", "x"] == 1).all()
+        assert td.is_consolidated() is keeps
+        td = make(0.0, value(), value()).consolidate()
+        torch.stack(list(make(2.0, "a", "b").unbind(0)), 0, out=td)
+        assert (td["n", "x"] == 2).all()
+        assert pickle.loads(pickle.dumps(td))["n", "s"].tolist() == ["a", "b"]
+
+    @pytest.mark.parametrize("shared", ["out", "rows", "one_row"])
+    @pytest.mark.parametrize(
+        "old, new",
+        [("a", "b"), (1, 2), ({"v": 1}, {"v": 2})],
+        ids=["str", "int", "dict"],
+    )
+    def test_consolidated_stack_out_shared(self, shared, old, new):
+        # #4410: the comparison of old and new values in shared memory doesn't wait
+        # for a lock that a killed process holds. Equal values keep the record
+        def make(value):
+            s = NonTensorStack(NonTensorData(value), NonTensorData(value))
+            n = TensorDict(s=s, x=torch.zeros(2), batch_size=[2])
+            return TensorDict(n=n, batch_size=[2])
+
+        for value in (old, new):
+            td, rows = make(old), list(make(value).unbind(0))
+            if shared == "out":
+                td.get("n").get("s").share_memory_()
+            for row in {"out": [], "rows": rows, "one_row": rows[1:]}[shared]:
+                row.share_memory_()
+            td = td.consolidate()
+            holder = (
+                td.get("n").get("s")[0] if shared == "out" else rows[1]["n"].get("s")
+            )
+            data = holder._non_tensordict["data"]
+            assert isinstance(data, (SynchronizedBase, BaseProxy))
+            lock = data.get_lock() if isinstance(data, SynchronizedBase) else None
+            writer = threading.Thread(
+                target=torch.stack, args=(rows, 0), kwargs={"out": td}, daemon=True
+            )
+            with lock or nullcontext():
+                writer.start()
+                writer.join(60)
+                assert not writer.is_alive()
+            assert td.is_consolidated() is (value is old)
+            assert td["n", "s"].tolist() == [value, value]
+
+    @pytest.mark.slow
+    def test_consolidated_stack_out_spawn(self):
+        # #4410: a process that got td as an argument read the old strings
+        def make(s):
+            n = TensorDict(x=torch.zeros(2), s=s, batch_size=[2])
+            return TensorDict(n=n, batch_size=[2])
+
+        td = make("old").consolidate()
+        torch.stack(list(make(NonTensorStack("a", "b")).unbind(0)), 0, out=td)
+        ctx = mp.get_context("spawn")
+        queue = ctx.Queue()
+        saved = self._SavesItself(td)
+        process = ctx.Process(target=self._read_and_fill, args=(td, saved, queue))
+        process.start()
+        try:
+            assert queue.get(timeout=60) == (["a", "b"], ["a", "b"])
+            process.join(60)
+            assert process.exitcode == 0
+        finally:
+            process.kill()
+            process.join()
+        assert (td["n", "x"] == 2).all()
+
+    @pytest.mark.filterwarnings("error:The method:UserWarning")
+    @pytest.mark.parametrize("write", ["set_at_", "update_at_"])
+    def test_consolidated_params_nested_rows(self, write):
+        # #4410: a string that these writes put in a tensordict nested in a
+        # tensorclass was lost by pickle, and torch.save raised
+        def make(x, s):
+            n = TensorDict(x=torch.full((2,), x), s=s, batch_size=[2])
+            return _Rows(x=torch.zeros(2), s=n, batch_size=[2])
+
+        old = NonTensorData("old", batch_size=[2])
+        params = TensorDictParams(make(0.0, old).consolidate(), no_convert=True)
+        td = params._param_td
+        params.set_at_(("s", "x"), 3.0, 0)  # a write of tensors keeps the record
+        assert td.is_consolidated()
+        for strings in (("old", "old"), ("a", "b")):
+            rows = make(1.0, NonTensorStack(*strings))
+            if write == "set_at_":
+                params.set_at_(("s", "s"), NonTensorStack(*strings), slice(None))
+            else:
+                params.update_at_(rows, slice(None))
+            assert self._strings(td, ("s", "s")) == list(strings)
+            assert td.is_consolidated() is (strings == ("old", "old"))
+            loaded = pickle.loads(pickle.dumps(params))
+            assert self._strings(loaded, ("s", "s")) == list(strings)
+        buffer = io.BytesIO()
+        torch.save(params, buffer)
+        buffer.seek(0)
+        loaded = torch.load(buffer, weights_only=False)
+        assert self._strings(loaded, ("s", "s")) == ["a", "b"]
+        # any write rebuilds the strings of a lazy stack: equal ones keep the record
+        n = lazy_stack([make(0.0, old).s, make(0.0, old).s], 1)
+        params = _Rows(x=torch.zeros(2), s=n, batch_size=[2]).consolidate()
+        params = TensorDictParams(params, no_convert=True)
+        params.set_at_(("s", "x"), 3.0, 0)
+        assert params._param_td.is_consolidated()
+        # a string of a tensorclass in a tensorclass: only a new one drops the record
+        params = _Rows(x=torch.zeros(2), s=make(0.0, old).s, batch_size=[2])
+        params.s = _Rows(x=torch.zeros(2), s=old, batch_size=[2])
+        params = TensorDictParams(params.consolidate(), no_convert=True)
+        params.set_at_(("s", "x"), 3.0, 0)
+        assert params._param_td.is_consolidated()
+        for strings in (("old", "old"), ("a", "b")):
+            params.set_at_(("s", "s"), NonTensorStack(*strings), slice(None))
+            assert params._param_td.is_consolidated() is (strings == ("old", "old"))
+        # no warning about the methods of a tensorclass that holds the string
+        params = _Rows(x=torch.zeros(2), s=old, batch_size=[2])
+        params = TensorDictParams(params, no_convert=True)
+        rows = _Rows(x=torch.zeros(2), s=NonTensorStack("a", "b"), batch_size=[2])
+        if write == "set_at_":
+            params.set_at_("s", NonTensorStack("a", "b"), slice(None))
+        else:
+            params.update_at_(rows, slice(None))
+        assert self._strings(params, "s") == ["a", "b"]
+
     @pytest.mark.parametrize("layout", ["1d", "nd_members", "stack_dim1", "nested"])
     @pytest.mark.parametrize("mode", ["plain", "locked", "memmap", "memmap_shared"])
     @pytest.mark.parametrize("write", ["update_", "copy_"])
@@ -4416,6 +4610,126 @@ class TestNonTensorData:
         td.get("s").update_(NonTensorStack("g", "h", "i"))
         assert files().keys() == {"meta.json"}
         assert TensorDict.load_memmap(tmp_path).get("s").tolist() == ["g", "h", "i"]
+
+    @pytest.mark.parametrize(
+        "rows",
+        [
+            ("new", "text"),
+            (1, 0.5),
+            ({"id": 0}, {"id": [1]}),
+            ([1, 2], ["a"]),
+            ("new", {1: 2}),
+            (["a", "b"], {3}),
+        ],
+        ids=["str", "number", "dict", "list", "str_and_dict", "list_and_set"],
+    )
+    @pytest.mark.parametrize("kind", ["rows", "nested_stack", "rows_with_batch_dim"])
+    @pytest.mark.parametrize("method", ["memmap", "memmap_"])
+    def test_memmap_stack_shared_unlocked(self, tmp_path, rows, kind, method):
+        # #4422: after unlock_(), the save raised for a string or a number per row,
+        # and wrote a dict or a list as the address of the process that holds it
+        def make(*rows):
+            batch_size = [3] if kind == "rows_with_batch_dim" else []
+            rows = [NonTensorData(row, batch_size=batch_size) for row in rows]
+            if kind == "nested_stack":
+                rows = [NonTensorStack(*rows), NonTensorStack(*rows[::-1])]
+            return TensorDict(s=NonTensorStack(*rows), batch_size=[2])
+
+        make("old", "older").memmap(tmp_path)
+        expected = make(*rows).get("s").tolist()
+        td = make(*rows).share_memory_()
+        td.unlock_()
+        getattr(td, method)(tmp_path)
+        loaded = TensorDict.load_memmap(tmp_path, allow_pickle=True)
+        # a shared dict or list does not equal its value
+        assert loaded.get("s").tolist() == expected
+
+    def test_memmap_stack_shared_unlocked_lock_held(self, tmp_path):
+        # #4422: a process that was killed can hold the lock of a row forever. The
+        # save waits at most a second in all, and raises, because the value can be
+        # half written
+        row = TensorDict(s="a").share_memory_()
+        row.unlock_()
+        td = TensorDict(s=NonTensorStack(*[row.get("s")] * 100), batch_size=[100])
+        errors = []
+
+        def save():
+            try:
+                td.memmap(tmp_path)
+            except RuntimeError as err:
+                errors.append(str(err))
+
+        with row.get("s")._non_tensordict["data"].get_lock():
+            writer = threading.Thread(target=save, daemon=True)
+            writer.start()
+            writer.join(60)
+            assert not writer.is_alive()
+        assert len(errors) == 1
+        assert "should only be shared between processes" in errors[0]
+        td.memmap(tmp_path)
+        assert TensorDict.load_memmap(tmp_path).get("s").tolist() == ["a"] * 100
+
+    @pytest.mark.parametrize("error", [TimeoutError, RuntimeError])
+    def test_shared_value_read_interrupted(self, tmp_path, monkeypatch, error):
+        # #4422: an exception that a signal handler raises while the process with
+        # the values answers ends the save, and is not taken for an unreadable value
+        def read(nontensor):
+            raise error("from a signal handler")
+
+        td = TensorDict(s=NonTensorStack({"a": 1}, {"a": 2}), batch_size=[2])
+        td.share_memory_()
+        one = TensorDict(s=NonTensorData({"a": 1})).share_memory_()
+        state_dict = one.state_dict()
+        td.unlock_()
+        tc = sys.modules["tensordict.tensorclass"]
+        monkeypatch.setattr(tc, "_from_shared_nontensor", read)
+        with pytest.raises(error, match="from a signal handler"):
+            td.memmap(tmp_path)
+        with pytest.raises(error, match="from a signal handler"):
+            torch.save(state_dict, io.BytesIO())
+
+    def test_memmap_stack_shared_unlocked_beside_proxies(self, tmp_path, monkeypatch):
+        # #4422: the save leaves alone the dicts that the user shares, and those
+        # whose process has ended or dropped them. It still raises for a string
+        # next to such a dict
+        def make(*rows):
+            string = NonTensorData("a").share_memory_()
+            string.unlock_()
+            td = TensorDict(s=NonTensorStack(string, string), batch_size=[2])
+            td["proxies"] = NonTensorStack(*map(NonTensorData, rows))
+            td["both"] = NonTensorStack(string, NonTensorData(rows[0]))
+            return td
+
+        def check(td, path):
+            with pytest.raises(RuntimeError, match="SynchronizedString"):
+                td.memmap(path)
+            del td["both"]
+            td.memmap(path)
+            loaded = TensorDict.load_memmap(path / "s")
+            assert loaded.tolist() == ["a", "a"]
+
+        with mp.Manager() as manager:
+            rows = [manager.dict(k=1), manager.list([1])]
+            check(make(*rows), tmp_path / "user")
+            loaded = TensorDict.load_memmap(tmp_path / "user", allow_pickle=True)
+            saved = loaded.get("proxies").tolist()
+            assert list(map(type, saved)) == list(map(type, rows))
+            rows[0]["k"] = 2
+            assert saved[0]["k"] == 2
+
+        tc = sys.modules["tensordict.tensorclass"]
+        with mp.Manager() as manager:
+            monkeypatch.setattr(tc, "_MP_MANAGER", manager)
+            ended = NonTensorData({"k": 1}).share_memory_()
+            ended.unlock_()
+            dropped = NonTensorData({"k": 1}).share_memory_()
+            dropped.unlock_()
+            # what a worker holds once the process that shared the dict drops it
+            dropped.data._close()
+            with pytest.raises(RemoteError):
+                dropped.data.copy()
+            check(make(dropped.data, dropped.data), tmp_path / "dropped")
+        check(make(ended.data, ended.data), tmp_path / "ended")
 
     @pytest.mark.skipif(os.name == "nt", reason="needs links and POSIX permissions")
     @pytest.mark.parametrize("folder", ["symlink", 0o500, 0o300, 0o600])
@@ -5921,6 +6235,126 @@ class TestNonTensorData:
         assert td["s"] == "abc"
         td.update_({"s": "new"})
         assert td["s"] == "new"
+
+    @pytest.mark.parametrize(
+        "value", ["abc", 3, 1.5, True, [1, "a"], {"k": 1}], ids=lambda v: str(type(v))
+    )
+    @pytest.mark.parametrize("strategy", ["shared", "memmap"])
+    def test_shared_state_dict_saved(self, value, strategy):
+        # #4421: torch.save of the state dict raised for a string or a number. With
+        # a list or dict, the file held a proxy, which ends with its process
+        def make(value):
+            entry = NonTensorData(value, batch_size=[2])
+            nested = TensorDict(v=entry.clone(), batch_size=[2])
+            return TensorDict(x=torch.ones(2), v=entry, n=nested, batch_size=[2])
+
+        td = make(value)
+        if strategy == "shared":
+            td.share_memory_()
+        else:
+            td.memmap_(share_non_tensor=True)
+        sd = td.state_dict()
+        td.update_(make(type(value)()))
+        td.update_(make(value))
+        file = io.BytesIO()
+        torch.save(sd, file)
+        file.seek(0)
+        for copy in (
+            torch.load(file, weights_only=True),
+            pickle.loads(pickle.dumps(sd)),
+            deepcopy(sd),
+        ):
+            loaded = make(type(value)()).load_state_dict(copy)
+            for key in ("v", ("n", "v")):
+                assert loaded[key] == value
+                assert type(loaded[key]) is type(value)
+        # as before, a deep copy has a dict, and a shallow one the shared object
+        state = sd._metadata["v"]["_non_tensor"]
+        assert type(deepcopy(state)) is type(shallow_copy(state)) is dict
+        assert shallow_copy(state)["data"] is state["data"]
+
+    def test_shared_state_dict_saved_proxies(self):
+        # #4421: a proxy that is the value of a MetaData[T], or whose process has
+        # ended, stays as it is
+        manager = mp.Manager()
+        ended, own = manager.dict(k=1), mp.Manager().list([1])
+        td = TensorDict(s="abc", own=MetaData[type(own)](own)).share_memory_()
+        loaded = pickle.loads(pickle.dumps(td.state_dict()))._metadata
+        assert loaded["s"]["_non_tensor"]["data"] == "abc"
+        assert type(loaded["own"]["_non_tensor"]["data"]) is type(own)
+        td = TensorDict(s="abc", d=NonTensorData({})).share_memory_()
+        td.get("d")._non_tensordict["data"] = ended
+        manager.shutdown()
+        assert b"DictProxy" in pickle.dumps(td.state_dict())
+
+    @staticmethod
+    def _load_and_write(sd, queue):
+        td = TensorDict(s="", d=NonTensorData({})).share_memory_()
+        td.load_state_dict(sd)
+        td.update_({"s": td["s"] + "b", "d": NonTensorData({**td["d"], "b": 2})})
+        td = TensorDict(d=NonTensorData({})).share_memory_()
+        td.load_state_dict(queue.get(timeout=60))
+        td.update_({"d": NonTensorData({**td["d"], "c": 3})})
+
+    def test_shared_state_dict_in_other_process(self):
+        # #4421: the state dict that another process gets holds the shared
+        # objects, as before
+        td = TensorDict(s="a", d=NonTensorData({"a": 1})).share_memory_()
+        queue = mp.Queue()
+        queue.put(td.exclude("s").state_dict())
+        process = mp.Process(target=self._load_and_write, args=(td.state_dict(), queue))
+        process.start()
+        process.join()
+        assert process.exitcode == 0
+        assert td["s"] == "ab" and td["d"] == {"a": 1, "b": 2, "c": 3}
+
+    @staticmethod
+    def _write_until_killed(td, size):
+        while True:
+            for char in "ab":
+                td.update_({"s": char * size})
+
+    @pytest.mark.parametrize("size", [20, 1000])
+    def test_shared_state_dict_saved_during_write(self, size):
+        # #4421: the file holds the old or the new string, and no mix of them
+        td = TensorDict(s="a" * size).share_memory_()
+        sd = td.state_dict()
+        process = mp.Process(target=self._write_until_killed, args=(td, size))
+        process.start()
+        try:
+            values = set()
+            end = time.monotonic() + 60
+            while len(values) < 2 and time.monotonic() < end:
+                for _ in range(200):
+                    loaded = pickle.loads(pickle.dumps(sd))
+                    values.add(loaded._metadata["s"]["_non_tensor"]["data"])
+        finally:
+            process.kill()
+            process.join()
+        assert values == {"a" * size, "b" * size}
+
+    @staticmethod
+    def _hold_lock(td, ready):
+        with td.get("s")._non_tensordict["data"].get_lock():
+            ready.set()
+            time.sleep(600)
+
+    def test_shared_state_dict_saved_lock_held(self):
+        # #4421: a process that was killed can hold the lock of a string for ever.
+        # The string can't be read then, and torch.save raises
+        td = TensorDict(s="abc").share_memory_()
+        sd = td.state_dict()
+        assert deepcopy(sd)._metadata["s"]["_non_tensor"]["data"] == "abc"
+        ready = mp.Event()
+        process = mp.Process(target=self._hold_lock, args=(td, ready))
+        process.start()
+        try:
+            assert ready.wait(60)
+        finally:
+            process.kill()
+            process.join()
+        with pytest.raises(RuntimeError, match="objects should only be shared"):
+            torch.save(sd, io.BytesIO())
 
     @pytest.mark.parametrize("legacy", [False, True])
     @pytest.mark.parametrize("share_dest", [False, True])
