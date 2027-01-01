@@ -9312,7 +9312,8 @@ class NonTensorStack(LazyStackedTensorDict):
                 json_serializable = _is_json_serializable(data)
                 if not json_serializable:
                     # #4422: after unlock_(), the rows are the shared objects
-                    data = _own_shared_rows(data, self.batch_dims)
+                    with contextlib.suppress(EOFError, OSError):
+                        data = _own_shared_rows(data, self.batch_dims)
                     json_serializable = _is_json_serializable(data)
                 if json_serializable:
                     jsondict["data"] = data
@@ -10137,23 +10138,19 @@ def _shared_scalar_value(nontensor):
 
 
 def _own_shared_rows(rows, depth: int):
-    """``rows``, lists nested ``depth`` deep, with the values of the shared objects that ``share_memory_()`` made.
+    """``rows``, lists nested ``depth`` deep, with the values of the objects that ``share_memory_()`` made.
 
-    What cannot be read stays, and so does a proxy of a manager of the user.
+    Raises an ``OSError`` or ``EOFError`` if the manager of this process does
+    not hold a shared dict or list, which can be one of the user, or has ended.
     """
     if depth:
         return [_own_shared_rows(row, depth - 1) for row in rows]
     if isinstance(rows, _SHARED_SCALAR_TYPES):
         return _shared_scalar_value(rows)
-    if (
-        isinstance(rows, _SHARED_VALUE_TYPES)
-        and _MP_MANAGER is not None
-        and rows._token.address == _MP_MANAGER.address
-    ):
-        try:
-            return _from_shared_nontensor(rows)
-        except (EOFError, OSError):
-            pass  # the manager has ended
+    if isinstance(rows, _SHARED_VALUE_TYPES):
+        if rows._token.address != getattr(_MP_MANAGER, "address", None):
+            raise ConnectionError
+        return _from_shared_nontensor(rows)
     return rows
 
 

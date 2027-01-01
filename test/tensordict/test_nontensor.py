@@ -4104,28 +4104,37 @@ class TestNonTensorData:
         assert TensorDict.load_memmap(tmp_path).get("s").tolist() == ["a", 3]
 
     def test_memmap_stack_shared_unlocked_beside_proxies(self, tmp_path, monkeypatch):
-        # #4422: the save takes the shared string out of its row, and leaves alone
-        # a dict that the user shares, and one whose process has ended
-        def make(row):
+        # #4422: the save leaves alone the dicts that the user shares, and those
+        # whose process has ended. It still raises for a string next to such a dict
+        def make(*rows):
             string = NonTensorData("a").share_memory_()
             string.unlock_()
-            return TensorDict(s=NonTensorStack(string, row), batch_size=[2])
+            td = TensorDict(s=NonTensorStack(string, string), batch_size=[2])
+            td["proxies"] = NonTensorStack(*map(NonTensorData, rows))
+            td["both"] = NonTensorStack(string, NonTensorData(rows[0]))
+            return td
+
+        def check(td, path):
+            with pytest.raises(RuntimeError, match="SynchronizedString"):
+                td.memmap(path)
+            del td["both"]
+            td.memmap(path)
+            loaded = TensorDict.load_memmap(path / "s")
+            assert loaded.tolist() == ["a", "a"]
 
         with mp.Manager() as manager:
-            make(NonTensorData(manager.dict(k=1))).memmap(tmp_path / "user")
+            check(make(manager.dict(k=1), manager.list([1])), tmp_path / "user")
             loaded = TensorDict.load_memmap(tmp_path / "user", allow_pickle=True)
-            string, proxy = loaded.get("s").tolist()
-            assert string == "a"
-            assert isinstance(proxy, BaseProxy)
-            assert proxy.copy() == {"k": 1}
+            rows = loaded.get("proxies").tolist()
+            assert all(isinstance(row, BaseProxy) for row in rows)
+            assert [rows[0].copy(), rows[1][:]] == [{"k": 1}, [1]]
 
         tc = sys.modules["tensordict.tensorclass"]
         with mp.Manager() as manager:
             monkeypatch.setattr(tc, "_MP_MANAGER", manager)
             ended = NonTensorData({"k": 1}).share_memory_()
             ended.unlock_()
-        make(ended).memmap(tmp_path / "ended")
-        assert (tmp_path / "ended" / "s" / "pickle.pkl").exists()
+        check(make(ended.data, ended.data), tmp_path / "ended")
 
     @pytest.mark.skipif(os.name == "nt", reason="needs links and POSIX permissions")
     @pytest.mark.parametrize("folder", ["symlink", 0o500, 0o300, 0o600])
