@@ -2726,6 +2726,81 @@ class TestNonTensorData:
         for key, value in (("number", number), ("not_utf8", not_utf8)):
             assert copy.get(key)._non_tensordict["data"] is value
 
+    @pytest.mark.parametrize("device", ["cpu", "meta"])
+    @pytest.mark.parametrize("rows_first", [False, True])
+    def test_lazy_stack_strings_after_to_inplace(self, rows_first, device):
+        # #4425: to(device, inplace=True) gives the new device to one string for
+        # a whole batch, and not to one string per row. A lazy stack that holds
+        # both raised when the strings were read.
+        one = TensorDict(x=torch.zeros(2), s="a", batch_size=[2])
+        rows = TensorDict(x=torch.zeros(2), s=["b", "c"], batch_size=[2])
+        members, expected = [one, rows], [["a", "a"], ["b", "c"]]
+        if rows_first:
+            members, expected = members[::-1], expected[::-1]
+        stack = lazy_stack(members)
+        assert stack.to(device, inplace=True) is stack
+        assert stack["x"].device.type == device
+        assert stack["s"] == expected
+        assert stack.to_dict()["s"] == expected
+        for copy in (
+            stack.to_tensordict(),
+            stack.clone(),
+            stack.consolidate(),
+            pickle.loads(pickle.dumps(stack)),
+            stack.to("meta", inplace=True),
+        ):
+            assert copy["s"] == expected
+        stack.set_at_("s", "new", (0, 0))
+        expected[0][0] = "new"
+        assert stack["s"] == expected
+
+    @pytest.mark.parametrize("stack", [torch.stack, lazy_stack])
+    def test_stack_strings_after_to_inplace(self, stack):
+        # #4425: torch.stack of a tensordict that was moved in place and one that
+        # was built on the device raised. The batch holds the entries of its
+        # samples, which the move does not change.
+        samples = [TensorDict(x=torch.zeros(()), s=s) for s in "abc"]
+        batch = torch.stack(samples[:2])
+        batch.to("cpu", inplace=True)
+        built = TensorDict(x=torch.zeros(2), s=["d", "e"], batch_size=[2], device="cpu")
+        for tds in ([batch, built], [built, batch]):
+            result = stack(tds)
+            assert result.device == torch.device("cpu")
+            assert result["s"] == [td["s"] for td in tds]
+            assert result.get("s").device is None
+        assert torch.stack(samples[1:])["s"] == ["b", "c"]
+
+    def test_nontensorstack_device_of_entries(self):
+        # #4425: the device of a string says nothing about where its data is, so
+        # the entries of a stack can have different ones. If one of them holds a
+        # tensor, at any place, they are checked as the members of any lazy stack.
+        stack = NonTensorStack(
+            NonTensorStack("a", "b"),
+            NonTensorData({"c": 1}, batch_size=[2], device="cpu"),
+            MetaData("d", batch_size=[2], device="meta"),
+        )
+        assert stack.device is None
+        assert stack.tolist() == [["a", "b"], [{"c": 1}] * 2, ["d", "d"]]
+        for entry in (
+            NonTensorData(torch.zeros(3), batch_size=[2], device="cpu"),
+            NonTensorStack("b", NonTensorData(torch.zeros(3))),
+            NonTensorData(TensorDict(a=torch.zeros(3)), batch_size=[2]),
+            _NonTensorDataWithExtra("a", extra=torch.zeros(2), batch_size=[2]),
+            _NonTensorDataWithExtra.from_tensordict(
+                TensorDict(extra=torch.zeros(2), batch_size=[2]), {"data": "a"}
+            ),
+            TensorDict(batch_size=[2]),
+        ):
+            other = NonTensorData("a", batch_size=[2], device="meta")
+            # has the device of entry
+            same = NonTensorData("b", batch_size=[2], device=entry.device)
+            for entries in (
+                [entry, other],
+                *itertools.permutations([entry, other, same]),
+            ):
+                with pytest.raises(RuntimeError, match="devices differ"):
+                    NonTensorStack(*entries)
+
     def test_nontensorstack_tolist_convert_nodes(self):
         stack = NonTensorStack.from_list(["a", "b"])
         assert stack.tolist(convert_nodes=True) == ["a", "b"]
