@@ -4090,9 +4090,11 @@ class TestNonTensorData:
 
     def test_memmap_stack_shared_unlocked_lock_held(self, tmp_path):
         # #4422: a process that was killed can hold the lock of a row forever. The
-        # save does not wait for it. It raises, because the value can be half written
-        td = TensorDict(s=NonTensorStack("a", 3), batch_size=[2]).share_memory_()
-        td.unlock_()
+        # save waits at most a second in all, and raises, because the value can be
+        # half written
+        row = TensorDict(s="a").share_memory_()
+        row.unlock_()
+        td = TensorDict(s=NonTensorStack(*[row.get("s")] * 100), batch_size=[100])
         errors = []
 
         def save():
@@ -4101,7 +4103,7 @@ class TestNonTensorData:
             except RuntimeError as err:
                 errors.append(str(err))
 
-        with td.get("s")[0]._non_tensordict["data"].get_lock():
+        with row.get("s")._non_tensordict["data"].get_lock():
             writer = threading.Thread(target=save, daemon=True)
             writer.start()
             writer.join(60)
@@ -4109,7 +4111,7 @@ class TestNonTensorData:
         assert len(errors) == 1
         assert "should only be shared between processes" in errors[0]
         td.memmap(tmp_path)
-        assert TensorDict.load_memmap(tmp_path).get("s").tolist() == ["a", 3]
+        assert TensorDict.load_memmap(tmp_path).get("s").tolist() == ["a"] * 100
 
     def test_memmap_stack_shared_unlocked_beside_proxies(self, tmp_path, monkeypatch):
         # #4422: the save leaves alone the dicts that the user shares, and those

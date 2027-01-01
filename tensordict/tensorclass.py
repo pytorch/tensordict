@@ -10178,13 +10178,18 @@ def _shared_scalar_value(nontensor):
 def _own_shared_rows(rows, depth: int):
     """``rows``, lists nested ``depth`` deep, with the values of the objects that ``share_memory_()`` made.
 
-    Raises an ``OSError`` or ``EOFError`` if the manager of this process does
-    not hold a shared dict or list, which can be one of the user, or has ended.
+    Raises an ``OSError`` or ``EOFError`` if a value can't be read, such as when
+    a killed process holds its lock, or if the manager of this process does not
+    hold a shared dict or list, which can be one of the user, or has ended.
     """
     if depth:
         return [_own_shared_rows(row, depth - 1) for row in rows]
     if isinstance(rows, _SHARED_SCALAR_TYPES):
-        return _read_shared_value(rows, rows)
+        value = _read_shared_value(rows, rows)
+        if value is rows:
+            # don't wait for the lock of each row
+            raise ConnectionError
+        return value
     if isinstance(rows, _SHARED_VALUE_TYPES):
         if rows._token.address != getattr(_MP_MANAGER, "address", None):
             raise ConnectionError
