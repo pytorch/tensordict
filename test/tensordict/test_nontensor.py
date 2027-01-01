@@ -3983,6 +3983,118 @@ class TestNonTensorData:
         assert [file.name for file in path.iterdir()] == ["meta.json"]
         assert TensorDict.load_memmap(path).tolist() == ["c", "d"]
 
+    def test_memmap_stack_update__failed_move(self, tmp_path, monkeypatch):
+        # #4398: a write that can't put its file in place keeps the saved rows
+        s = NonTensorStack("a", "b").memmap_(tmp_path)
+
+        def refuse(src, dst):
+            raise PermissionError(dst)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "replace", refuse)
+            with pytest.raises(PermissionError):
+                s.update_(NonTensorStack("c", "d"))
+        assert os.listdir(tmp_path) == ["meta.json"]
+        assert NonTensorStack.load_memmap(tmp_path).tolist() == ["a", "b"]
+
+    @pytest.mark.parametrize("finishes_first", [0, 1])
+    @pytest.mark.parametrize("rows", ["long", "pickled"])
+    def test_memmap_stack_update__lockstep(
+        self, tmp_path, monkeypatch, rows, finishes_first
+    ):
+        # #4398: two writes at the same moment returned, but left a file with
+        # the bytes of both, or a meta.json that names a deleted pickle.pkl
+        sources = [
+            NonTensorStack("c", "d"),
+            NonTensorStack("e" * 9, "f") if rows == "long" else NonTensorStack({1}, 2),
+        ]
+        stacks = [NonTensorStack("a", "b").memmap_(tmp_path) for _ in sources]
+        both, done = threading.Barrier(2, timeout=30), threading.Event()
+        seen, returned = set(), []
+
+        def paused_open(file, mode="r", *args, **kwargs):
+            # both writes wait for each other before and after they open their
+            # first file, and then one of them runs to its end
+            ident = threading.current_thread().name
+            if mode != "wb" or ident in seen:
+                return open(file, mode, *args, **kwargs)
+            seen.add(ident)
+            both.wait()
+            result = open(file, mode, *args, **kwargs)
+            both.wait()
+            if ident != str(finishes_first):
+                assert done.wait(timeout=30)
+            return result
+
+        def write(i):
+            try:
+                stacks[i].update_(sources[i])
+                returned.append(sources[i].tolist())
+            finally:
+                if i == finishes_first:
+                    done.set()
+
+        module = sys.modules[NonTensorStack.__module__]
+        monkeypatch.setattr(module, "open", paused_open, raising=False)
+        threads = [
+            threading.Thread(target=write, args=(i,), name=str(i)) for i in (0, 1)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60)
+        monkeypatch.undo()
+        assert len(seen) == len(returned) == 2
+        loaded = NonTensorStack.load_memmap(tmp_path, allow_pickle=True)
+        assert loaded.tolist() in returned
+
+    @pytest.mark.parametrize("before", ["json", "pickled"])
+    @pytest.mark.parametrize("outer", ["json", "pickled"])
+    @pytest.mark.parametrize("inner", ["json", "pickled"])
+    def test_memmap_stack_update__write_inside_write(
+        self, tmp_path, monkeypatch, before, outer, inner
+    ):
+        # #4398: a write that runs between any two steps of another one. The
+        # folder also loads at each step, where a process can be killed.
+        rows = {"json": ["c", "d"], "pickled": [{1}, 2]}
+        old = ["a", "b"] if before == "json" else [{0}, "b"]
+        new_outer, new_inner = rows[outer], [rows[inner][0], "inner"]
+        module = sys.modules[NonTensorStack.__module__]
+
+        def load(path):
+            return NonTensorStack.load_memmap(path, allow_pickle=True).tolist()
+
+        def run(step):
+            # Returns whether the outer write had a step with this number
+            path = tmp_path / str(step)
+            first, second = (NonTensorStack(*old).memmap_(path) for _ in range(2))
+            calls, returned = itertools.count(), []
+
+            def hooked(fn):
+                def call(*args, **kwargs):
+                    result = fn(*args, **kwargs)
+                    if next(calls) == step:
+                        assert load(path) in (old, new_outer)
+                        second.update_(NonTensorStack(*new_inner))
+                        returned.append(new_inner)
+                    return result
+
+                return call
+
+            with monkeypatch.context() as patch:
+                patch.setattr(module, "open", hooked(open), raising=False)
+                for name in ("replace", "listdir", "unlink"):
+                    patch.setattr(os, name, hooked(getattr(os, name)))
+                first.update_(NonTensorStack(*new_outer))
+                returned.append(new_outer)
+            assert load(path) in returned
+            return new_inner in returned
+
+        step = 0
+        while run(step):
+            step += 1
+        assert step >= 3
+
     def test_update__stack_row_count_unchanged_cases(self):
         # #3531: the cases next to the row-count check keep their behaviour
         s = NonTensorStack("a", "b")

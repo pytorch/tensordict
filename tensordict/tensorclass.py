@@ -9293,7 +9293,7 @@ class NonTensorStack(LazyStackedTensorDict):
         robust_key,
         replace: bool = False,
     ) -> T:
-        # replace: delete the folder at prefix once the rows are serialized
+        # replace: delete all else that the folder at prefix holds
         memmaped_leaves = memmaped
         if not memmaped and prefix is not None:
             memmaped_leaves = True
@@ -9320,10 +9320,8 @@ class NonTensorStack(LazyStackedTensorDict):
                     pickled = pickle.dumps(data)
                 json_str = json.dumps(jsondict, separators=(",", ":")).encode("utf-8")
                 if replace:
-                    # Not strict: a read-only parent keeps the folder, and other
-                    # processes can write to it at the same time.
-                    shutil.rmtree(prefix, ignore_errors=True)
-                    os.makedirs(prefix, exist_ok=True)
+                    _replace_stack_files(prefix, pickled, json_str)
+                    return
                 if pickled is not None:
                     with open(prefix / "pickle.pkl", "wb") as f:
                         f.write(pickled)
@@ -9552,7 +9550,7 @@ class NonTensorStack(LazyStackedTensorDict):
                 )
             # this is the only way break_on_memmap is False
             break_on_memmap = False
-            # _memmap_ replaces the folder once the new rows are serialized. A link
+            # _memmap_ replaces the files once the new rows are serialized. A link
             # or a read-only folder raises here, before any row changes.
             path = self._path_to_memmap
             if path.exists() and (
@@ -10140,6 +10138,49 @@ def _holds_shared_value(nontensor, value) -> bool:
     return type(shared) is type(value) and (
         shared == value or (shared != shared and value != value)
     )
+
+
+def _replace_stack_files(folder: Path, pickled: bytes | None, json_str: bytes) -> None:
+    """Makes the files of a NonTensorStack the only content of ``folder``.
+
+    Each file is written under a name of its own and moved into place, so the
+    folder loads at every moment, and also once several processes that wrote to
+    it at the same time are done (#4398). ``meta.json`` must not name a missing
+    ``pickle.pkl``: a write that deletes it writes ``meta.json`` again, and one
+    that misses it writes both again.
+    """
+    files = {"meta.json": json_str}
+    if pickled is not None:
+        files = {"pickle.pkl": pickled, **files}
+    tmp = folder / f".{os.urandom(8).hex()}.tmp"
+
+    def put(name):
+        while True:
+            with open(tmp, "wb") as f:
+                f.write(files[name])
+            try:
+                return os.replace(tmp, folder / name)
+            except FileNotFoundError:
+                # Another write deleted tmp. If the folder is gone, open raises.
+                pass
+
+    try:
+        found = set()
+        while not files.keys() <= found:
+            for name in files:
+                put(name)
+            found = set(os.listdir(folder))
+        for name in found - files.keys():
+            # Not strict: the rows are saved, and another write can be faster
+            try:
+                os.unlink(folder / name)
+            except OSError:
+                shutil.rmtree(folder / name, ignore_errors=True)
+        if pickled is None and "pickle.pkl" in found:
+            put("meta.json")
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _update_shared_nontensor(nontensor, val, *, clear=True):
