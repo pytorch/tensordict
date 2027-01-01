@@ -1069,6 +1069,54 @@ class TestNonTensorData:
         assert values == ["a", "b", "c"]
         assert stack.tolist() == ["a", "b", "c"]
 
+    # #4442: each row got all the rows, without an error
+    @pytest.mark.parametrize("linked", [True, False])
+    @pytest.mark.parametrize(
+        "old,key,rows",
+        [
+            ([["a", "b"], ["c", "d"]], slice(None), [["A", "B"], ["C", "D"]]),
+            # one row, and a batch whose last dim is not its number of rows
+            ([["a", "b", "c"], ["d", "e", "f"]], slice(1), [["A", "B", "C"]]),
+            ([["a", "b", "c"], ["d", "e", "f"]], slice(None), [["A"] * 3, ["B"] * 3]),
+            # a value can be a list
+            ([["a", "b"], ["c", "d"]], slice(None), [[["A"], ["B"]], [["C"], 1]]),
+            ([[["a", "b"]] * 2] * 2, 0, [["A", "B"], ["C", "D"]]),
+            ([[["a", "b"]] * 2] * 2, slice(None), [[["A", "B"]] * 2, [["C", "D"]] * 2]),
+        ],
+    )
+    def test_linked_list_nested_rows(self, old, key, rows, linked):
+        stack = NonTensorStack.from_list(old)
+        td = TensorDict(s=stack, batch_size=stack.batch_size)
+        entry = td["s"] if linked else td.get("s")
+        entry[key] = rows
+        expected = list(old)
+        expected[key] = rows
+        assert td["s"].tolist() == expected
+        assert td.get("s").batch_size == td.batch_size
+        if linked:
+            assert entry.tolist() == expected
+        # rows that do not fit still raise, and change nothing
+        with pytest.raises(RuntimeError):
+            entry[key] = [["x"] * 5] * 5
+        assert td["s"].tolist() == expected
+
+    # #4442: each row got the iterator, which the list had used up
+    @pytest.mark.parametrize("batch_dims", [1, 2])
+    def test_linked_list_iterator(self, batch_dims):
+        old = ["a", "b"] if batch_dims == 1 else [["a", "b"], ["c", "d"]]
+        new = ["A", "B"] if batch_dims == 1 else [["A", "B"], ["C", "D"]]
+        stack = NonTensorStack.from_list(old)
+        td = TensorDict(s=stack, batch_size=stack.batch_size)
+        values = td["s"]
+        values[:] = (row for row in new)
+        assert values == new
+        assert td["s"].tolist() == new
+        values[2:] = iter(())
+        assert td["s"].tolist() == new
+        # a tuple or a string is one value for each row
+        values[:1] = ("v",)
+        assert td[(0,) * batch_dims]["s"] == ("v",)
+
     @set_list_to_stack(True)
     @pytest.mark.parametrize(
         "rows,batch_size",

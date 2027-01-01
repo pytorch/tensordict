@@ -25,7 +25,7 @@ import time
 import warnings
 import weakref
 from collections import defaultdict
-from collections.abc import KeysView
+from collections.abc import Iterator, KeysView
 from dataclasses import is_dataclass
 from functools import wraps
 from numbers import Number
@@ -5436,6 +5436,9 @@ class LinkedList(list):
     :class:`~tensordict.NonTensorStack`, and so does
     :meth:`~tensordict.TensorDictBase.tolist` with ``as_linked_list=True``.
     Setting an item (``values[0] = "z"``) writes the value to the tensordict.
+    ``sort`` and ``reverse`` reorder the list only and keep it linked, so a
+    later item assignment goes to the row at that position in the tensordict.
+    ``sorted(values)`` gives a list of its own.
     The methods that change the length of the list (``append``, ``extend``,
     ``insert``, ``pop``, ``remove``, ``clear`` and ``del``) change the list
     only, and unlink it from the tensordict: later item assignments no longer
@@ -5473,6 +5476,16 @@ class LinkedList(list):
         # Keep the old items, to put them back if the write to the tensordict
         # fails.
         is_slice = isinstance(key, slice)
+        if (
+            is_slice
+            and isinstance(value, Iterator)
+            # without rows, nothing is written. Rows of different lengths can
+            # raise half-way
+            and self[key]
+            and -1 not in td.batch_size
+        ):
+            # it gives its items once, and both writes need them
+            value = list(value)
         old = list(self) if is_slice else list.__getitem__(self, key)
         super().__setitem__(key, value)
         try:

@@ -9767,7 +9767,7 @@ class NonTensorStack(LazyStackedTensorDict):
         try:
             if not is_tensor_collection(value):
                 if isinstance(value, list):
-                    value = NonTensorStack(*value)
+                    value = self._stack_rows(index, value)
                 else:
                     value = NonTensorData(data=value)
             super().__setitem__(index, value)
@@ -9777,6 +9777,23 @@ class NonTensorStack(LazyStackedTensorDict):
                 )
         finally:
             _BREAK_ON_MEMMAP.value = True
+
+    def _stack_rows(self, index: IndexType, rows: list) -> NonTensorStack:
+        """The stack that ``self[index] = rows`` writes, with one element per item.
+
+        If ``rows`` are lists that fit the batch dims of ``self[index]``, each
+        element is an item of a row. Any other list in ``rows`` is a value.
+        """
+        cls = type(index)
+        # the batch dims of self[index]
+        ndim = self.batch_dims - (cls is int)
+        if ndim > 1 and (cls is int or cls is slice):
+            shape = self.batch_size[-ndim:]
+            if cls is slice:
+                shape = (len(range(shape[0])[index]), *shape[1:])
+            if _fits_shape(rows, shape):
+                return NonTensorStack._from_list(rows, device=None, ndim=ndim)
+        return NonTensorStack(*rows)
 
     def _setitem_member(self, member: int, member_index: IndexType, piece) -> None:
         td = self.tensordicts[member]
@@ -9906,6 +9923,18 @@ class NonTensorStack(LazyStackedTensorDict):
 
 
 _register_tensor_class(NonTensorStack)
+
+
+def _fits_shape(rows, shape: Sequence[int]) -> bool:
+    """Whether ``rows`` are lists nested as ``shape``. Their items can be lists too, but not stacks."""
+    if not shape:
+        return not isinstance(rows, NonTensorStack)
+    return (
+        isinstance(rows, list)
+        and len(rows) == shape[0]
+        and all(_fits_shape(row, shape[1:]) for row in rows)
+    )
+
 
 # The fast paths of NonTensorStack. They apply to a flat stack: a 1-D stack of
 # NonTensorData elements with an empty batch size, which is what a list of
