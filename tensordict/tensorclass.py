@@ -7897,9 +7897,6 @@ class NonTensorDataBase(TensorClass):
         The value is not copied. Unlike ``clone(recurse=False)``, this runs no
         ``__post_init__``, and keeps all the fields that a subclass adds.
         """
-        if is_compiling():
-            # a new entry would compile again for each new value
-            return self
         td = self._tensordict
         fields = dict(self._non_tensordict)
         if td._is_shared or td._is_memmap:
@@ -9210,8 +9207,6 @@ class NonTensorStack(LazyStackedTensorDict):
 
     def _new_entry(self) -> Self:
         """See ``NonTensorDataBase._new_entry``."""
-        if is_compiling():
-            return self
         if not self.tensordicts:
             return self.clone(recurse=False)
         return type(self)(

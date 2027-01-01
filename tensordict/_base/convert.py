@@ -1830,8 +1830,9 @@ class _Conversion:
                 key: (
                     value.clone()
                     if not _is_tensor_collection(type(value))
+                    # a new entry would compile again for each new value
                     else (
-                        value._new_entry()
+                        (value if is_compiling() else value._new_entry())
                         if is_non_tensor(value)
                         else (
                             value.clone()
