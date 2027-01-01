@@ -233,6 +233,23 @@ the default mode changes the file:
   >>> TensorDict.load_memmap(root / "data")["a"]
   MemoryMappedTensor([1., 1., 1.])
 
+The ``mode`` applies to tensors only. After ``load_memmap``, a write to a
+string or another non-tensor entry stays in memory. To write these entries to
+the files of a directory too, load with the default mode. Then call
+:meth:`~tensordict.TensorDictBase.memmap_` with the same path:
+
+  >>> _ = TensorDict(a=torch.zeros(3), name="old", batch_size=[3]).save(root / "named")
+  >>> writer = TensorDict.load_memmap(root / "named").memmap_(root / "named")
+  >>> _ = writer.update_(TensorDict(a=torch.ones(3), name="new", batch_size=[3]))
+  >>> TensorDict.load_memmap(root / "named")["name"]
+  'new'
+
+Here, ``memmap_`` copies no tensor, because each one already maps its file. It
+locks the tensordict. Let only one process write the strings of a directory:
+if two processes each write one row, one of the rows can be lost. Don't load
+the directory during such a write, because ``load_memmap`` can raise an error.
+To change a string in an archive, save the archive again.
+
 In-place writes into a directory loaded with ``mode="r"`` stay in the memory
 of the process that made them. Pickling it, as :mod:`multiprocessing` queues
 and spawned ``DataLoader`` workers do, and :func:`torch.save` record the file
