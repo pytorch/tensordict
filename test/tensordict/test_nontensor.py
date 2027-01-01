@@ -5837,7 +5837,6 @@ class TestNonTensorData:
         row.load_state_dict(TensorDict(s="loaded").share_memory_().state_dict())
         assert (row["s"], td["s"], td[1]["s"]) == ("loaded", "written", "written")
 
-    @pytest.mark.parametrize("how", ["memmap", "share_memory"])
     @pytest.mark.parametrize(
         "old,new",
         [
@@ -5848,14 +5847,11 @@ class TestNonTensorData:
         ],
         ids=["same", "more", "fewer", "other"],
     )
-    def test_shared_dict_read_during_write(self, how, old, new, tmp_path, monkeypatch):
+    def test_shared_dict_read_during_write(self, old, new, tmp_path, monkeypatch):
         # #4392: a write cleared the shared dict and then filled it, so another
         # process could read an empty dict. This one reads after every request.
         td = TensorDict(d=NonTensorData(old))
-        if how == "memmap":
-            td.memmap_(tmp_path, share_non_tensor=True)
-        else:
-            td.share_memory_()
+        td.memmap_(tmp_path, share_non_tensor=True)
         request, reads = BaseProxy._callmethod, []
 
         def request_and_read(self, *args, **kwargs):

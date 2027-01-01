@@ -6535,7 +6535,7 @@ def _in_own_folder(self, non_tensor: dict[str, Any]) -> dict[str, Any]:
         # which has no folder, holds that of the whole entry: it gets its own.
         keep = plain or self._tensordict._memmap_prefix is not None
         if shares and keep and _holds_unchanged(own["data"], value):
-            _update_shared_nontensor(own["data"], value)
+            _update_shared_nontensor(own["data"], value, clear=False)
             value = own["data"]
         elif shares and not plain:
             value = _share_memory_nontensor(value, manager=None)
@@ -7691,7 +7691,9 @@ class NonTensorDataBase(TensorClass):
                     )
                 share_non_tensor = self._metadata["_share_non_tensor"]
                 if share_non_tensor:
-                    _update_shared_nontensor(self._non_tensordict["data"], data)
+                    _update_shared_nontensor(
+                        self._non_tensordict["data"], data, clear=False
+                    )
                 else:
                     self._non_tensordict["data"] = data
                 if not _is_memmaped_from_above and "memmap_prefix" in self._metadata:
@@ -10128,25 +10130,31 @@ def _holds_shared_value(nontensor, value) -> bool:
     )
 
 
-def _update_shared_nontensor(nontensor, val):
+def _update_shared_nontensor(nontensor, val, *, clear=True):
+    """Writes ``val`` into ``nontensor``, an object in shared memory.
+
+    With ``clear=False``, a dict is not cleared first. Each call is one request
+    to the manager, and another process that reads in between would get an
+    empty dict (#4392). Its keys then keep their order, and each key that
+    ``val`` lacks costs a request.
+    """
     if isinstance(nontensor, multiprocessing.managers.ListProxy):
         # read val first: it can be nontensor itself
         nontensor[:] = list(_from_shared_nontensor(val))
     elif isinstance(nontensor, multiprocessing.managers.DictProxy):
         val = dict(_from_shared_nontensor(val))
-        # Each call is one request to the manager, and another process can read
-        # in between: write first, so that it does not get an empty dict (#4392)
+        if val and not clear:
+            nontensor.update(val)
+            if len(nontensor) == len(val):
+                return
+            for key in nontensor.keys():
+                if key not in val:
+                    nontensor.pop(key, None)
+            if len(nontensor) == len(val):
+                return
+            # a key does not equal its copy in the manager, such as NaN
+        nontensor.clear()
         nontensor.update(val)
-        if len(nontensor) != len(val):
-            if val:
-                for key in nontensor.keys():
-                    if key not in val:
-                        nontensor.pop(key, None)
-            if len(nontensor) != len(val):
-                # val is empty, or has a key that does not equal its copy in the
-                # manager, such as NaN
-                nontensor.clear()
-                nontensor.update(val)
     elif isinstance(nontensor, multiprocessing.sharedctypes.Synchronized):
         obj = nontensor.get_obj()
         if isinstance(obj, ctypes.c_bool):
