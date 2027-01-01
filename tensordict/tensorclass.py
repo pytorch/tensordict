@@ -7706,8 +7706,9 @@ class NonTensorDataBase(TensorClass):
                     _memmap_(
                         self, prefix=self._metadata["memmap_prefix"], robust_key=True
                     )
-                    # None marks a row, which has no folder: see _in_own_folder
-                    self._tensordict._memmap_prefix = own_prefix
+                    if share_non_tensor:
+                        # None marks a row, which has no folder: see _in_own_folder
+                        self._tensordict._memmap_prefix = own_prefix
                 return self
             elif not inplace and self.is_locked:
                 raise RuntimeError(_LOCK_ERROR)
@@ -10133,8 +10134,19 @@ def _update_shared_nontensor(nontensor, val):
         nontensor[:] = list(_from_shared_nontensor(val))
     elif isinstance(nontensor, multiprocessing.managers.DictProxy):
         val = dict(_from_shared_nontensor(val))
-        nontensor.clear()
+        # Each call is one request to the manager, and another process can read
+        # in between: write first, so that it does not get an empty dict (#4392)
         nontensor.update(val)
+        if len(nontensor) != len(val):
+            if val:
+                for key in nontensor.keys():
+                    if key not in val:
+                        nontensor.pop(key, None)
+            if len(nontensor) != len(val):
+                # val is empty, or has a key that does not equal its copy in the
+                # manager, such as NaN
+                nontensor.clear()
+                nontensor.update(val)
     elif isinstance(nontensor, multiprocessing.sharedctypes.Synchronized):
         obj = nontensor.get_obj()
         if isinstance(obj, ctypes.c_bool):

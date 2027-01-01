@@ -5837,6 +5837,62 @@ class TestNonTensorData:
         row.load_state_dict(TensorDict(s="loaded").share_memory_().state_dict())
         assert (row["s"], td["s"], td[1]["s"]) == ("loaded", "written", "written")
 
+    @pytest.mark.parametrize("how", ["memmap", "share_memory"])
+    @pytest.mark.parametrize(
+        "old,new",
+        [
+            ({"a": 1, "b": 1}, {"a": 2, "b": 2}),
+            ({"a": 1}, {"a": 2, "b": 2}),
+            ({"a": 1, "b": 1, "c": 1}, {"a": 2, "c": 2}),
+            ({"a": 1, "b": 1}, {"c": 2}),
+        ],
+        ids=["same", "more", "fewer", "other"],
+    )
+    def test_shared_dict_read_during_write(self, how, old, new, tmp_path, monkeypatch):
+        # #4392: a write cleared the shared dict and then filled it, so another
+        # process could read an empty dict. This one reads after every request.
+        td = TensorDict(d=NonTensorData(old))
+        if how == "memmap":
+            td.memmap_(tmp_path, share_non_tensor=True)
+        else:
+            td.share_memory_()
+        request, reads = BaseProxy._callmethod, []
+
+        def request_and_read(self, *args, **kwargs):
+            result = request(self, *args, **kwargs)
+            reads.append(request(self, "copy"))
+            return result
+
+        with monkeypatch.context() as m:
+            m.setattr(BaseProxy, "_callmethod", request_and_read)
+            td.update_({"d": NonTensorData(new)})
+        assert reads
+        for read in reads:
+            assert read.items() >= new.items()
+        assert td["d"] == new
+
+    @pytest.mark.parametrize("how", ["memmap", "share_memory"])
+    @pytest.mark.parametrize("new", [{}, {float("nan"): 2}], ids=["empty", "nan"])
+    def test_shared_dict_write_replaces_keys(self, how, new, tmp_path):
+        # #4392: no key of an earlier write stays, nor one that is not equal to itself
+        td = TensorDict(d=NonTensorData({"a": 1, "b": 1}))
+        if how == "memmap":
+            td.memmap_(tmp_path, share_non_tensor=True)
+        else:
+            td.share_memory_()
+        for _ in range(2):
+            td.update_({"d": NonTensorData(new)})
+            assert str(td["d"]) == str(new)
+
+    @pytest.mark.parametrize("share", [True, False])
+    def test_memmap_row_saved_path_after_write(self, share, tmp_path):
+        # #4392: only a row that shares its value keeps no folder after a write
+        td = TensorDict(s=NonTensorData("a", batch_size=[2]), batch_size=[2])
+        row = td.memmap_(tmp_path, share_non_tensor=share)[0]
+        row.update_({"s": "b"})
+        path = None if share else tmp_path / "s" / "_tensordict"
+        assert row.get("s").saved_path == path
+
     @pytest.mark.parametrize("share", [True, False])
     def test_memmap_failed_write(self, share, tmp_path):
         # #4392: after a write of the file that failed, a shared entry read as the
