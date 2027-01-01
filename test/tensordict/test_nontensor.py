@@ -2606,6 +2606,35 @@ class TestNonTensorData:
         assert copy.get("a").extra == "extra"
         assert copy.get("a").not_a_field == 1
 
+    def test_to_tensordict_subclass_with_constructor(self):
+        # #4414: to_tensordict() does not call the constructor of a subclass,
+        # which can need other arguments
+        class Entry(NonTensorData):
+            def __new__(cls, data, tag, **kwargs):
+                return super().__new__(cls)
+
+            def __init__(self, data, tag, **kwargs):
+                super().__init__(data, **kwargs)
+                object.__setattr__(self, "tag", tag)
+
+        class Stack(NonTensorStack):
+            def __init__(self, rows, tag):
+                super().__init__(*rows, stack_dim=0)
+                self.tag = tag
+
+        td = TensorDict(
+            entry=Entry("a", "tag", batch_size=[2]),
+            stack=Stack([NonTensorData("a"), NonTensorData("b")], "tag"),
+            batch_size=[2],
+        )
+        copy = td.to_tensordict()
+        for key, cls in (("entry", Entry), ("stack", Stack)):
+            assert type(copy.get(key)) is cls
+            assert copy.get(key).tag == "tag"
+        td.update_({"entry": "new"})
+        assert copy["entry"] == "a"
+        assert copy.get("stack").tolist() == ["a", "b"]
+
     @pytest.mark.parametrize("locked", [False, True])
     def test_to_tensordict_in_vmap(self, locked):
         # #4414: the new entry of to_tensordict() keeps the dim that vmap hides

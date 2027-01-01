@@ -7905,8 +7905,11 @@ class NonTensorDataBase(TensorClass):
                 # a dict or list that another process holds (#4039), or a shared
                 # object of the user
                 return self
-        result = type(self).__new__(type(self))
-        if type(self) is not NonTensorData:
+        cls = type(self)
+        if getattr(cls, "__slots__", None):
+            return self  # a subclass with attributes that are not in __dict__
+        result = object.__new__(cls)
+        if cls is not NonTensorData:
             # the attributes that a subclass sets besides its fields
             result.__dict__.update(self.__dict__)
         object.__setattr__(result, "_tensordict", td._clone(recurse=False))
@@ -9213,9 +9216,11 @@ class NonTensorStack(LazyStackedTensorDict):
 
     def _new_entry(self) -> Self:
         """See ``NonTensorDataBase._new_entry``."""
-        if not self.tensordicts:
-            return self.clone(recurse=False)
-        result = type(self)(
+        if type(self) is not NonTensorStack or not self.tensordicts:
+            # a subclass can have a constructor of its own, and without rows
+            # there is no value to write
+            return self
+        result = NonTensorStack(
             *[td._new_entry() for td in self.tensordicts],
             stack_dim=self.stack_dim,
             stack_dim_name=self._td_dim_name,
