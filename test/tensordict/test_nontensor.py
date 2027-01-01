@@ -2933,7 +2933,7 @@ class TestNonTensorData:
 
     @staticmethod
     def _strings(td, key):
-        value = td[key]  # a str if each of the 2 rows holds the same one
+        value = td.get(key)  # a str if each of the 2 rows holds the same one
         return [value] * 2 if isinstance(value, str) else value.tolist()
 
     def _check_consolidated_copies(self, td, key, expected, consolidated):
@@ -3003,12 +3003,15 @@ class TestNonTensorData:
             process.join()
         assert (td["n", "x"] == 2).all()
 
+    @pytest.mark.filterwarnings("error:The method:UserWarning")
+    @pytest.mark.parametrize("nested", ["tensordict", "tensorclass"])
     @pytest.mark.parametrize("write", ["set_at_", "update_at_"])
-    def test_consolidated_params_nested_rows(self, write):
+    def test_consolidated_params_nested_rows(self, write, nested):
         # #4410: a string that these writes put in a tensordict nested in a
         # tensorclass was lost by pickle, and torch.save raised
         def make(x, s):
-            n = TensorDict(x=torch.full((2,), x), s=s, batch_size=[2])
+            cls = _Rows if nested == "tensorclass" else TensorDict
+            n = cls(x=torch.full((2,), x), s=s, batch_size=[2])
             return _Rows(x=torch.zeros(2), s=n, batch_size=[2])
 
         old = NonTensorData("old", batch_size=[2])
@@ -3019,18 +3022,18 @@ class TestNonTensorData:
         for strings in (("old", "old"), ("a", "b")):
             rows = make(1.0, NonTensorStack(*strings))
             if write == "set_at_":
-                params.set_at_(("s", "s"), rows.s.get("s"), slice(None))
+                params.set_at_(("s", "s"), NonTensorStack(*strings), slice(None))
             else:
                 params.update_at_(rows, slice(None))
-            assert self._strings(td.s, "s") == list(strings)
+            assert self._strings(td, ("s", "s")) == list(strings)
             assert td.is_consolidated() is (strings == ("old", "old"))
             loaded = pickle.loads(pickle.dumps(params))
-            assert self._strings(loaded.s, "s") == list(strings)
+            assert self._strings(loaded, ("s", "s")) == list(strings)
         buffer = io.BytesIO()
         torch.save(params, buffer)
         buffer.seek(0)
         loaded = torch.load(buffer, weights_only=False)
-        assert self._strings(loaded.s, "s") == ["a", "b"]
+        assert self._strings(loaded, ("s", "s")) == ["a", "b"]
 
     @pytest.mark.parametrize("layout", ["1d", "nd_members", "stack_dim1", "nested"])
     @pytest.mark.parametrize("mode", ["plain", "locked", "memmap", "memmap_shared"])

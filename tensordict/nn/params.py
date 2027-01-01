@@ -47,6 +47,7 @@ from tensordict.base import (
     _register_tensor_class,
     _SELF_NESTING_ERROR,
     _SetMissingEntryError,
+    _unwrap_tensorclass,
     BEST_ATTEMPT_INPLACE,
     CompatibleType,
     NO_DEFAULT,
@@ -436,7 +437,7 @@ def _set_replaced_non_tensor(param_td, data):
             {"old": old, "new": value}, ("old",), ("new",)
         ):
             # a lock parent can hold the consolidated record (#4410)
-            parent._mark_consolidated_stale()
+            _unwrap_tensorclass(parent)._mark_consolidated_stale()
         parent._set_str(
             key[-1],
             value,
