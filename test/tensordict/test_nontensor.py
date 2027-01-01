@@ -25,9 +25,11 @@ import time
 import warnings
 import weakref
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from copy import copy as shallow_copy, deepcopy
 from dataclasses import dataclass
 from multiprocessing.managers import BaseProxy, SyncManager
+from multiprocessing.reduction import ForkingPickler
 from multiprocessing.sharedctypes import SynchronizedBase
 from types import SimpleNamespace
 from typing import Any
@@ -3216,6 +3218,198 @@ class TestNonTensorData:
         torch.stack([row.clone() for row in td.unbind(0)], 0, out=td)
         assert td.is_consolidated()
         assert pickle.loads(pickle.dumps(td))["n", "s"] == "a"
+
+    @staticmethod
+    def _strings(td, key):
+        value = td.get(key)  # a str if each of the 2 rows holds the same one
+        return [value] * 2 if isinstance(value, str) else value.tolist()
+
+    def _check_consolidated_copies(self, td, key, expected, consolidated):
+        # the pickled and saved copies hold the strings of td. One that is sent
+        # to another process shares the tensors if the record is kept
+        assert td.is_consolidated() is consolidated
+        buffer = io.BytesIO()
+        torch.save(td, buffer)
+        buffer.seek(0)
+        for loaded in (
+            pickle.loads(pickle.dumps(td)),
+            torch.load(buffer, weights_only=False),
+        ):
+            assert self._strings(loaded, key + ("s",)) == expected
+            assert (loaded[key + ("x",)] == td[key + ("x",)]).all()
+        sent = pickle.loads(ForkingPickler.dumps(td))
+        td[key + ("x",)].fill_(7)
+        assert (sent[key + ("x",)] == 7).all().item() is consolidated
+        # the storage still holds the tensors, also if the strings are new
+        assert td.consolidate(inplace=True) is td
+
+    @pytest.mark.parametrize("nested", ["tensordict", "tensorclass"])
+    @pytest.mark.parametrize("old", [("a", "a"), ("a", "b")])
+    @pytest.mark.parametrize("new", [("c", "c"), ("a", "c")])
+    def test_consolidated_stack_out(self, nested, old, new):
+        # #4410: new strings that torch.stack(out=) put in a nested entry were
+        # lost by pickle and torch.save. Equal ones keep the consolidated record
+        def make(x, rows):
+            cls = _Rows if nested == "tensorclass" else TensorDict
+            n = cls(x=torch.full((2,), x), s=NonTensorStack(*rows), batch_size=[2])
+            return TensorDict(m=TensorDict(n=n, batch_size=[2]), batch_size=[2])
+
+        td = make(0.0, old).consolidate()
+        for x, rows in ((1.0, old), (2.0, new)):
+            torch.stack(list(make(x, rows).unbind(0)), 0, out=td)
+            assert self._strings(td, ("m", "n", "s")) == list(rows)
+            assert (td["m", "n", "x"] == x).all()
+            self._check_consolidated_copies(td, ("m", "n"), list(rows), rows is old)
+        # one string for the whole batch, held as one value
+        n = TensorDict(s=NonTensorData("a", batch_size=[2]), batch_size=[2])
+        td = TensorDict(n=n, batch_size=[2]).consolidate()
+        for value in ("a", "c"):
+            rows = TensorDict(n=TensorDict(s=value, batch_size=[2]), batch_size=[2])
+            torch.stack(list(rows.unbind(0)), 0, out=td)
+            assert td.is_consolidated() is (value == "a")
+            loaded = pickle.loads(pickle.dumps(td))
+            assert self._strings(loaded, ("n", "s")) == [value] * 2
+
+    @pytest.mark.parametrize(
+        "value, keeps",
+        [
+            (lambda: float("nan"), True),
+            (lambda: {"v": np.array([1.0, np.nan])}, True),
+            (lambda: {"v": torch.eye(2).to_sparse()}, False),
+            (lambda: [torch.zeros(2, device="meta")], False),
+        ],
+        ids=["nan", "arrays", "sparse", "meta"],
+    )
+    def test_consolidated_stack_out_values(self, value, keeps):
+        # #4410: equal NaN and arrays keep the consolidated record. A tensor that
+        # torch.equal can't compare drops it, and doesn't stop the write halfway
+        def make(x, a, b):
+            s = NonTensorStack(NonTensorData(a), NonTensorData(b))
+            n = TensorDict(s=s, x=torch.full((2,), x), batch_size=[2])
+            return TensorDict(n=n, batch_size=[2])
+
+        td = make(0.0, value(), value()).consolidate()
+        torch.stack(list(make(1.0, value(), value()).unbind(0)), 0, out=td)
+        assert (td["n", "x"] == 1).all()
+        assert td.is_consolidated() is keeps
+        td = make(0.0, value(), value()).consolidate()
+        torch.stack(list(make(2.0, "a", "b").unbind(0)), 0, out=td)
+        assert (td["n", "x"] == 2).all()
+        assert pickle.loads(pickle.dumps(td))["n", "s"].tolist() == ["a", "b"]
+
+    @pytest.mark.parametrize("shared", ["out", "rows", "one_row"])
+    @pytest.mark.parametrize(
+        "old, new",
+        [("a", "b"), (1, 2), ({"v": 1}, {"v": 2})],
+        ids=["str", "int", "dict"],
+    )
+    def test_consolidated_stack_out_shared(self, shared, old, new):
+        # #4410: the comparison of old and new values in shared memory doesn't wait
+        # for a lock that a killed process holds. Equal values keep the record
+        def make(value):
+            s = NonTensorStack(NonTensorData(value), NonTensorData(value))
+            n = TensorDict(s=s, x=torch.zeros(2), batch_size=[2])
+            return TensorDict(n=n, batch_size=[2])
+
+        for value in (old, new):
+            td, rows = make(old), list(make(value).unbind(0))
+            if shared == "out":
+                td.get("n").get("s").share_memory_()
+            for row in {"out": [], "rows": rows, "one_row": rows[1:]}[shared]:
+                row.share_memory_()
+            td = td.consolidate()
+            holder = (
+                td.get("n").get("s")[0] if shared == "out" else rows[1]["n"].get("s")
+            )
+            data = holder._non_tensordict["data"]
+            assert isinstance(data, (SynchronizedBase, BaseProxy))
+            lock = data.get_lock() if isinstance(data, SynchronizedBase) else None
+            writer = threading.Thread(
+                target=torch.stack, args=(rows, 0), kwargs={"out": td}, daemon=True
+            )
+            with lock or nullcontext():
+                writer.start()
+                writer.join(60)
+                assert not writer.is_alive()
+            assert td.is_consolidated() is (value is old)
+            assert td["n", "s"].tolist() == [value, value]
+
+    @pytest.mark.slow
+    def test_consolidated_stack_out_spawn(self):
+        # #4410: a process that got td as an argument read the old strings
+        def make(s):
+            n = TensorDict(x=torch.zeros(2), s=s, batch_size=[2])
+            return TensorDict(n=n, batch_size=[2])
+
+        td = make("old").consolidate()
+        torch.stack(list(make(NonTensorStack("a", "b")).unbind(0)), 0, out=td)
+        ctx = mp.get_context("spawn")
+        queue = ctx.Queue()
+        saved = self._SavesItself(td)
+        process = ctx.Process(target=self._read_and_fill, args=(td, saved, queue))
+        process.start()
+        try:
+            assert queue.get(timeout=60) == (["a", "b"], ["a", "b"])
+            process.join(60)
+            assert process.exitcode == 0
+        finally:
+            process.kill()
+            process.join()
+        assert (td["n", "x"] == 2).all()
+
+    @pytest.mark.filterwarnings("error:The method:UserWarning")
+    @pytest.mark.parametrize("write", ["set_at_", "update_at_"])
+    def test_consolidated_params_nested_rows(self, write):
+        # #4410: a string that these writes put in a tensordict nested in a
+        # tensorclass was lost by pickle, and torch.save raised
+        def make(x, s):
+            n = TensorDict(x=torch.full((2,), x), s=s, batch_size=[2])
+            return _Rows(x=torch.zeros(2), s=n, batch_size=[2])
+
+        old = NonTensorData("old", batch_size=[2])
+        params = TensorDictParams(make(0.0, old).consolidate(), no_convert=True)
+        td = params._param_td
+        params.set_at_(("s", "x"), 3.0, 0)  # a write of tensors keeps the record
+        assert td.is_consolidated()
+        for strings in (("old", "old"), ("a", "b")):
+            rows = make(1.0, NonTensorStack(*strings))
+            if write == "set_at_":
+                params.set_at_(("s", "s"), NonTensorStack(*strings), slice(None))
+            else:
+                params.update_at_(rows, slice(None))
+            assert self._strings(td, ("s", "s")) == list(strings)
+            assert td.is_consolidated() is (strings == ("old", "old"))
+            loaded = pickle.loads(pickle.dumps(params))
+            assert self._strings(loaded, ("s", "s")) == list(strings)
+        buffer = io.BytesIO()
+        torch.save(params, buffer)
+        buffer.seek(0)
+        loaded = torch.load(buffer, weights_only=False)
+        assert self._strings(loaded, ("s", "s")) == ["a", "b"]
+        # any write rebuilds the strings of a lazy stack: equal ones keep the record
+        n = lazy_stack([make(0.0, old).s, make(0.0, old).s], 1)
+        params = _Rows(x=torch.zeros(2), s=n, batch_size=[2]).consolidate()
+        params = TensorDictParams(params, no_convert=True)
+        params.set_at_(("s", "x"), 3.0, 0)
+        assert params._param_td.is_consolidated()
+        # a string of a tensorclass in a tensorclass: only a new one drops the record
+        params = _Rows(x=torch.zeros(2), s=make(0.0, old).s, batch_size=[2])
+        params.s = _Rows(x=torch.zeros(2), s=old, batch_size=[2])
+        params = TensorDictParams(params.consolidate(), no_convert=True)
+        params.set_at_(("s", "x"), 3.0, 0)
+        assert params._param_td.is_consolidated()
+        for strings in (("old", "old"), ("a", "b")):
+            params.set_at_(("s", "s"), NonTensorStack(*strings), slice(None))
+            assert params._param_td.is_consolidated() is (strings == ("old", "old"))
+        # no warning about the methods of a tensorclass that holds the string
+        params = _Rows(x=torch.zeros(2), s=old, batch_size=[2])
+        params = TensorDictParams(params, no_convert=True)
+        rows = _Rows(x=torch.zeros(2), s=NonTensorStack("a", "b"), batch_size=[2])
+        if write == "set_at_":
+            params.set_at_("s", NonTensorStack("a", "b"), slice(None))
+        else:
+            params.update_at_(rows, slice(None))
+        assert self._strings(params, "s") == ["a", "b"]
 
     @pytest.mark.parametrize("layout", ["1d", "nd_members", "stack_dim1", "nested"])
     @pytest.mark.parametrize("mode", ["plain", "locked", "memmap", "memmap_shared"])

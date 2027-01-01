@@ -2368,6 +2368,8 @@ class TensorDict(TensorDictBase):
                         or (is_tensorclass(dest) and type(new_dest) is type(dest))
                     )
                 )
+                if replace_locked and not is_compiling() and is_non_tensor(dest):
+                    self._mark_consolidated_stale_if_changed(dest, new_dest)
                 self._set_str(
                     key,
                     new_dest,
