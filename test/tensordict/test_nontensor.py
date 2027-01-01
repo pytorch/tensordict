@@ -4055,6 +4055,78 @@ class TestNonTensorData:
         assert files().keys() == {"meta.json"}
         assert TensorDict.load_memmap(tmp_path).get("s").tolist() == ["g", "h", "i"]
 
+    @pytest.mark.parametrize(
+        "rows",
+        [
+            ("new", "text"),
+            (1, 0.5),
+            ({"id": 0}, {"id": [1]}),
+            ([1, 2], ["a"]),
+            ("new", {1: 2}),
+            (["a", "b"], {3}),
+        ],
+        ids=["str", "number", "dict", "list", "str_and_dict", "list_and_set"],
+    )
+    @pytest.mark.parametrize("kind", ["rows", "nested_stack", "rows_with_batch_dim"])
+    @pytest.mark.parametrize("method", ["memmap", "memmap_"])
+    def test_memmap_stack_shared_unlocked(self, tmp_path, rows, kind, method):
+        # #4422: after unlock_(), the save raised for a string or a number per row,
+        # and wrote a dict or a list as the address of the process that holds it
+        def make(*rows):
+            batch_size = [3] if kind == "rows_with_batch_dim" else []
+            rows = [NonTensorData(row, batch_size=batch_size) for row in rows]
+            if kind == "nested_stack":
+                rows = [NonTensorStack(*rows), NonTensorStack(*rows[::-1])]
+            return TensorDict(s=NonTensorStack(*rows), batch_size=[2])
+
+        make("old", "older").memmap(tmp_path)
+        expected = make(*rows).get("s").tolist()
+        td = make(*rows).share_memory_()
+        td.unlock_()
+        getattr(td, method)(tmp_path)
+        loaded = TensorDict.load_memmap(tmp_path, allow_pickle=True)
+        # a shared dict or list does not equal its value
+        assert loaded.get("s").tolist() == expected
+
+    def test_memmap_stack_shared_unlocked_lock_held(self, tmp_path):
+        # #4422: a process that was killed can hold the lock of a row forever. The
+        # save does not wait for it
+        td = TensorDict(s=NonTensorStack("a", 3), batch_size=[2]).share_memory_()
+        td.unlock_()
+        locks = [
+            row._non_tensordict["data"].get_lock() for row in td.get("s").tensordicts
+        ]
+        with locks[0], locks[1]:
+            writer = threading.Thread(target=td.memmap, args=(tmp_path,), daemon=True)
+            writer.start()
+            writer.join(60)
+            assert not writer.is_alive()
+        assert TensorDict.load_memmap(tmp_path).get("s").tolist() == ["a", 3]
+
+    def test_memmap_stack_shared_unlocked_beside_proxies(self, tmp_path, monkeypatch):
+        # #4422: the save takes the shared string out of its row, and leaves alone
+        # a dict that the user shares, and one whose process has ended
+        def make(row):
+            string = NonTensorData("a").share_memory_()
+            string.unlock_()
+            return TensorDict(s=NonTensorStack(string, row), batch_size=[2])
+
+        with mp.Manager() as manager:
+            make(NonTensorData(manager.dict(k=1))).memmap(tmp_path / "user")
+            loaded = TensorDict.load_memmap(tmp_path / "user", allow_pickle=True)
+            string, proxy = loaded.get("s").tolist()
+            assert string == "a"
+            assert isinstance(proxy, BaseProxy)
+            assert proxy.copy() == {"k": 1}
+
+        tc = sys.modules["tensordict.tensorclass"]
+        with mp.Manager() as manager:
+            monkeypatch.setattr(tc, "_MP_MANAGER", manager)
+            ended = NonTensorData({"k": 1}).share_memory_()
+            ended.unlock_()
+        make(ended).memmap(tmp_path / "ended")
+        assert (tmp_path / "ended" / "s" / "pickle.pkl").exists()
+
     @pytest.mark.skipif(os.name == "nt", reason="needs links and POSIX permissions")
     @pytest.mark.parametrize("folder", ["symlink", 0o500, 0o300, 0o600])
     def test_memmap_stack_update__folder_not_deletable(self, tmp_path, folder):

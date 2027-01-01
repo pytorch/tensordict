@@ -9310,6 +9310,10 @@ class NonTensorStack(LazyStackedTensorDict):
                     "device": device,
                 }
                 json_serializable = _is_json_serializable(data)
+                if not json_serializable:
+                    # #4422: after unlock_(), the rows are the shared objects
+                    data = _own_shared_rows(data, self.batch_dims)
+                    json_serializable = _is_json_serializable(data)
                 if json_serializable:
                     jsondict["data"] = data
                     pickled = None
@@ -10130,6 +10134,27 @@ def _shared_scalar_value(nontensor):
         return value.decode("utf-8")
     except UnicodeDecodeError:
         return nontensor
+
+
+def _own_shared_rows(rows, depth: int):
+    """``rows``, lists nested ``depth`` deep, with the values of the shared objects that ``share_memory_()`` made.
+
+    What cannot be read stays, and so does a proxy of a manager of the user.
+    """
+    if depth:
+        return [_own_shared_rows(row, depth - 1) for row in rows]
+    if isinstance(rows, _SHARED_SCALAR_TYPES):
+        return _shared_scalar_value(rows)
+    if (
+        isinstance(rows, _SHARED_VALUE_TYPES)
+        and _MP_MANAGER is not None
+        and rows._token.address == _MP_MANAGER.address
+    ):
+        try:
+            return _from_shared_nontensor(rows)
+        except (EOFError, OSError):
+            pass  # the manager has ended
+    return rows
 
 
 def _holds_shared_value(nontensor, value) -> bool:
