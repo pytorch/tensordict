@@ -140,10 +140,11 @@ except when ``memmap`` or ``save`` writes a ``.tdz`` archive.
 You can write into its tensors in place, but you cannot add, remove, or
 replace an entry (see :ref:`keys-locking`).
 
-If two tensordicts share a string or another non-tensor entry, don't save both
-with ``memmap_``. A later write to the entry reaches only the directory of the
-second save. Methods such as ``select`` give such a tensordict. Copy it before
-the save, with ``clone()``:
+Two tensordicts can share a string or another non-tensor entry, for example
+after ``other = td.select("name")``. If you save both with ``memmap_``, a later
+write to that entry through either one changes only the directory of the second
+save. The first directory keeps the old value, and there is no error. Tensors
+are not affected. To avoid this, save a copy made with ``clone()``:
 
   >>> td = TensorDict(a=torch.zeros(3), name="old", batch_size=[3])
   >>> other = td.select("name").clone()
