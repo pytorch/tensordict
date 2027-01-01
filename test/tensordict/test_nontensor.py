@@ -3052,6 +3052,8 @@ class TestNonTensorData:
         sent = pickle.loads(ForkingPickler.dumps(td))
         td[key + ("x",)].fill_(7)
         assert (sent[key + ("x",)] == 7).all().item() is consolidated
+        # the storage still holds the tensors, also if the strings are new
+        assert td.consolidate(inplace=True) is td
 
     @pytest.mark.parametrize("nested", ["tensordict", "tensorclass"])
     @pytest.mark.parametrize("old", [("a", "a"), ("a", "b")])

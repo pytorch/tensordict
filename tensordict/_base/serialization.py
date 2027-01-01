@@ -2313,7 +2313,7 @@ class _Serialization:
             # are not known to be equal
             same = False
         if not same:
-            self._mark_consolidated_stale()
+            self._mark_consolidated_stale(non_tensor=True)
 
     def _update_consolidated_metadata(self) -> None:
         # pickle, torch.save and send rebuild a consolidated tensordict from
