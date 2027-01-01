@@ -7,8 +7,9 @@ Writes the tensordict to a new zarr store and returns a tensordict backed by it.
 Each leaf becomes an array of the store, and each nested tensordict a
 group. An existing store at `filename` is overwritten. The batch
 size and the names of the batch dimensions are saved in the store
-attributes, so that [`from_zarr()`](tensordict.TensorDictBase.from_zarr.html#tensordict.TensorDictBase.from_zarr) restores them. Requires
-`zarr>=3.1.1`. See [Save and load tensordicts](../../saving.html#saving).
+attributes, so that [`from_zarr()`](tensordict.TensorDictBase.from_zarr.html#tensordict.TensorDictBase.from_zarr) restores them, except some
+names of nested tensordicts: see its note. Requires `zarr>=3.1.1`.
+See [Save and load tensordicts](../../saving.html#saving).
 
 For a lazy stack, only the keys that [`keys()`](tensordict.TensorDictBase.keys.html#tensordict.TensorDictBase.keys) lists, the keys
 that every stacked tensordict has, are written: the other keys are

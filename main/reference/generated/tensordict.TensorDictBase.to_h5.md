@@ -9,7 +9,8 @@ group. An existing file at `filename` is overwritten. The returned
 tensordict keeps the batch size and the names of the batch dimensions,
 and the file stores them in the attributes of each group. Requires
 `h5py`. [`from_h5()`](tensordict.TensorDictBase.from_h5.html#tensordict.TensorDictBase.from_h5) opens the file again and restores them
-(since TensorDict 0.17). See [Save and load tensordicts](../../saving.html#saving).
+(since TensorDict 0.17), except some names of nested tensordicts: see
+its note. See [Save and load tensordicts](../../saving.html#saving).
 
 For a lazy stack, only the keys that [`keys()`](tensordict.TensorDictBase.keys.html#tensordict.TensorDictBase.keys) lists, the keys
 that every stacked tensordict has, are written: the other keys are

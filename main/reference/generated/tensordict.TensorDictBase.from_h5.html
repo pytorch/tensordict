@@ -79,7 +79,7 @@
 
 <meta name="llm:navigation-file" content="https://docs.pytorch.org/tensordict/stable/llms.txt">
 <meta name="llm:sitemap" content="https://docs.pytorch.org/tensordict/stable/sitemap.xml">
-<meta name="llm:version" content="main (0.17.0.dev7991+gd6b41dbf8.d20270101)">
+<meta name="llm:version" content="main (0.17.0.dev7994+gdea331847.d20270101)">
 <meta name="llm:project" content="tensordict">
 <meta name="llm:page-type" content="api">
 <link rel="alternate" type="text/plain" href="https://docs.pytorch.org/tensordict/stable/llms.txt" title="LLM Navigation Guide">
@@ -185,7 +185,7 @@
   fbq('track', 'PageView');
 </script>
 <script>
-  document.documentElement.setAttribute('data-version', 'main (0.17.0.dev7991+gd6b41dbf8.d20270101)');
+  document.documentElement.setAttribute('data-version', 'main (0.17.0.dev7994+gdea331847.d20270101)');
 </script>
 <noscript>
   <img height="1" width="1" src="https://www.facebook.com/tr?id=243028289693773&ev=PageView&noscript=1" />
@@ -1812,8 +1812,9 @@ the result: the leading dimensions that all its entries share.
 Exclusive with <code class="docutils literal notranslate"><span class="pre">auto_batch_size</span></code>. A file written by
 <a class="reference internal" href="tensordict.TensorDictBase.to_h5.html#tensordict.TensorDictBase.to_h5" title="tensordict.TensorDictBase.to_h5"><code class="xref py py-meth docutils literal notranslate"><span class="pre">to_h5()</span></code></a> stores the batch sizes and the dim names, and
 <code class="docutils literal notranslate"><span class="pre">from_h5</span></code> restores them, as <code class="docutils literal notranslate"><span class="pre">from_zarr</span></code> does (since
-TensorDict 0.17): with <code class="docutils literal notranslate"><span class="pre">batch_size</span></code>, only the nested
-tensordicts get their stored batch sizes, and with
+TensorDict 0.17), except some names of nested tensordicts (see
+the note below). With <code class="docutils literal notranslate"><span class="pre">batch_size</span></code>, only the nested
+tensordicts get their stored batch sizes. With
 <code class="docutils literal notranslate"><span class="pre">auto_batch_size=True</span></code>, the batch sizes are inferred from the
 stored ones, which an empty tensordict or a non-tensor entry
 keeps. Defaults to <code class="docutils literal notranslate"><span class="pre">None</span></code>: in a file that another program
@@ -1829,6 +1830,14 @@ one <a class="reference internal" href="tensordict.NonTensorData.html#tensordict
 dataset. Defaults to <code class="docutils literal notranslate"><span class="pre">False</span></code>.</p></li>
 </ul>
 </dd>
+</dl>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>A nested tensordict gets only the names of the batch dimensions
+that it shares with the root. Set the others again after opening:
+<code class="docutils literal notranslate"><span class="pre">td[&quot;nested&quot;].names</span> <span class="pre">=</span> <span class="pre">[&quot;batch&quot;,</span> <span class="pre">&quot;time&quot;]</span></code>.</p>
+</div>
+<dl class="field-list simple">
 <dt class="field-odd">Returns<span class="colon">:</span></dt>
 <dd class="field-odd"><p>A <a class="reference internal" href="tensordict.PersistentTensorDict.html#tensordict.PersistentTensorDict" title="tensordict.PersistentTensorDict"><code class="xref py py-class docutils literal notranslate"><span class="pre">PersistentTensorDict</span></code></a> backed by the file.</p>
 </dd>
@@ -2211,7 +2220,7 @@ other methods, see <a class="reference internal" href="../td.html#api-tensordict
        "headline": "TensorDictBase.from_h5",
        "description": "A dict[str, torch.Tensor] that behaves like one tensor. - TensorDictBase.from_h5",
        "url": "/reference/generated/tensordict.TensorDictBase.from_h5.html",
-       "articleBody": "TensorDictBase.from_h5# classmethod TensorDictBase.from_h5(filename, *, mode: str = \u0027r\u0027, auto_batch_size: bool = False, batch_dims: int | None = None, batch_size: Size | None = None, non_tensor_as_stack: bool = False)# Opens an HDF5 file as a PersistentTensorDict. The data stays in the file: entries are read when they are accessed. Requires h5py. See Save and load tensordicts and PersistentTensorDict. Parameters: filename (str or path) \u2013 the path to the HDF5 file. Keyword Arguments: mode (str, optional) \u2013 how the file is opened, as in h5py.File: \"r\" (read only), \"r+\" (read and write), and so on. Defaults to \"r\". auto_batch_size (bool, optional) \u2013 if True, sets the batch size to the largest leading shape that all the entries share. Exclusive with batch_size. Defaults to False. batch_dims (int, optional) \u2013 the maximum number of batch dimensions. Turns on auto_batch_size (since TensorDict 0.17). Defaults to None. batch_size (Size or list of int, optional) \u2013 the batch size of the result: the leading dimensions that all its entries share. Exclusive with auto_batch_size. A file written by to_h5() stores the batch sizes and the dim names, and from_h5 restores them, as from_zarr does (since TensorDict 0.17): with batch_size, only the nested tensordicts get their stored batch sizes, and with auto_batch_size=True, the batch sizes are inferred from the stored ones, which an empty tensordict or a non-tensor entry keeps. Defaults to None: in a file that another program or an older tensordict wrote, each nested tensordict gets the largest batch size that its entries share, and every nested tensordict gets batch_size when it is passed. non_tensor_as_stack (bool, optional) \u2013 if True, a non-tensor dataset that tensordict did not write, such as a string column with one string per row, reads as a NonTensorStack of its rows when its leading dimensions equal the batch size. Otherwise it reads as one NonTensorData that holds the whole dataset. Defaults to False. Returns: A PersistentTensorDict backed by the file. Raises: TypeError \u2013 if both auto_batch_size=True and batch_size are given. Examples \u003e\u003e\u003e import os \u003e\u003e\u003e import tempfile \u003e\u003e\u003e import torch \u003e\u003e\u003e from tensordict import TensorDict \u003e\u003e\u003e data = TensorDict(key1=torch.zeros(3), key2=torch.ones(3), batch_size=[3]) \u003e\u003e\u003e with tempfile.TemporaryDirectory() as tmpdir: ... path = os.path.join(tmpdir, \"file.h5\") ... _ = data.to_h5(path) ... td = TensorDict.from_h5(path) ... print(td) PersistentTensorDict(batch_size=[3], fields={key1: f32[], key2: f32[]}) Every tensordict class and every tensorclass has this method. For the other methods, see Methods by task.",
+       "articleBody": "TensorDictBase.from_h5# classmethod TensorDictBase.from_h5(filename, *, mode: str = \u0027r\u0027, auto_batch_size: bool = False, batch_dims: int | None = None, batch_size: Size | None = None, non_tensor_as_stack: bool = False)# Opens an HDF5 file as a PersistentTensorDict. The data stays in the file: entries are read when they are accessed. Requires h5py. See Save and load tensordicts and PersistentTensorDict. Parameters: filename (str or path) \u2013 the path to the HDF5 file. Keyword Arguments: mode (str, optional) \u2013 how the file is opened, as in h5py.File: \"r\" (read only), \"r+\" (read and write), and so on. Defaults to \"r\". auto_batch_size (bool, optional) \u2013 if True, sets the batch size to the largest leading shape that all the entries share. Exclusive with batch_size. Defaults to False. batch_dims (int, optional) \u2013 the maximum number of batch dimensions. Turns on auto_batch_size (since TensorDict 0.17). Defaults to None. batch_size (Size or list of int, optional) \u2013 the batch size of the result: the leading dimensions that all its entries share. Exclusive with auto_batch_size. A file written by to_h5() stores the batch sizes and the dim names, and from_h5 restores them, as from_zarr does (since TensorDict 0.17), except some names of nested tensordicts (see the note below). With batch_size, only the nested tensordicts get their stored batch sizes. With auto_batch_size=True, the batch sizes are inferred from the stored ones, which an empty tensordict or a non-tensor entry keeps. Defaults to None: in a file that another program or an older tensordict wrote, each nested tensordict gets the largest batch size that its entries share, and every nested tensordict gets batch_size when it is passed. non_tensor_as_stack (bool, optional) \u2013 if True, a non-tensor dataset that tensordict did not write, such as a string column with one string per row, reads as a NonTensorStack of its rows when its leading dimensions equal the batch size. Otherwise it reads as one NonTensorData that holds the whole dataset. Defaults to False. Note A nested tensordict gets only the names of the batch dimensions that it shares with the root. Set the others again after opening: td[\"nested\"].names = [\"batch\", \"time\"]. Returns: A PersistentTensorDict backed by the file. Raises: TypeError \u2013 if both auto_batch_size=True and batch_size are given. Examples \u003e\u003e\u003e import os \u003e\u003e\u003e import tempfile \u003e\u003e\u003e import torch \u003e\u003e\u003e from tensordict import TensorDict \u003e\u003e\u003e data = TensorDict(key1=torch.zeros(3), key2=torch.ones(3), batch_size=[3]) \u003e\u003e\u003e with tempfile.TemporaryDirectory() as tmpdir: ... path = os.path.join(tmpdir, \"file.h5\") ... _ = data.to_h5(path) ... td = TensorDict.from_h5(path) ... print(td) PersistentTensorDict(batch_size=[3], fields={key1: f32[], key2: f32[]}) Every tensordict class and every tensorclass has this method. For the other methods, see Methods by task.",
        "author": {
          "@type": "Organization",
          "name": "PyTorch Contributors",

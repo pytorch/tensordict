@@ -28,8 +28,9 @@ the result: the leading dimensions that all its entries share.
 Exclusive with `auto_batch_size`. A file written by
 [`to_h5()`](tensordict.TensorDictBase.to_h5.html#tensordict.TensorDictBase.to_h5) stores the batch sizes and the dim names, and
 `from_h5` restores them, as `from_zarr` does (since
-TensorDict 0.17): with `batch_size`, only the nested
-tensordicts get their stored batch sizes, and with
+TensorDict 0.17), except some names of nested tensordicts (see
+the note below). With `batch_size`, only the nested
+tensordicts get their stored batch sizes. With
 `auto_batch_size=True`, the batch sizes are inferred from the
 stored ones, which an empty tensordict or a non-tensor entry
 keeps. Defaults to `None`: in a file that another program
@@ -43,6 +44,12 @@ with one string per row, reads as a
 leading dimensions equal the batch size. Otherwise it reads as
 one [`NonTensorData`](tensordict.NonTensorData.html#tensordict.NonTensorData) that holds the whole
 dataset. Defaults to `False`.
+
+Note
+
+A nested tensordict gets only the names of the batch dimensions
+that it shares with the root. Set the others again after opening:
+`td["nested"].names = ["batch", "time"]`.
 
 Returns:
 

@@ -45,6 +45,12 @@ non-tensor values. `False` rejects them before decoding.
 0.17). Tensor and JSON entries are unaffected. Defaults to
 `None`.
 
+Note
+
+A nested tensordict gets only the names of the batch dimensions
+that it shares with the root. Set the others again after opening:
+`td["nested"].names = ["batch", "time"]`.
+
 Returns:
 
 A [`PersistentTensorDict`](tensordict.PersistentTensorDict.html#tensordict.PersistentTensorDict) backed by the store.
