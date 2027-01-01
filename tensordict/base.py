@@ -7870,6 +7870,9 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
 
         Processes that receive the tensordict, for example through
         :mod:`torch.multiprocessing`, then read and write the same tensors.
+        Keep a reference to the tensordict in this process while others use it.
+        Once it is freed, they can read or change the non-tensor values, such as
+        strings, of another tensordict.
         The lock forbids adding, removing or replacing entries, but in-place
         writes work (see :ref:`keys-locking`). On a tensordict whose device is
         CUDA, the call does nothing: CUDA tensors are shared already, and the
