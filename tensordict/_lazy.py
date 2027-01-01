@@ -1427,10 +1427,10 @@ def _is_plain_non_tensor(entry) -> bool:
         return False
     if isinstance(entry, LazyStackedTensorDict):
         return all(_is_plain_non_tensor(member) for member in entry.tensordicts)
-    # the stored value: reading a shared one would wait for its lock
-    value = entry._non_tensordict.get("data")
-    return entry._tensordict.is_empty() and not (
+    # the stored values: reading a shared one would wait for its lock
+    return entry._tensordict.is_empty() and not any(
         isinstance(value, Tensor) or _is_tensor_collection(type(value))
+        for value in entry._non_tensordict.values()
     )
 
 

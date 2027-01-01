@@ -2782,7 +2782,11 @@ class TestNonTensorData:
         for entry in (
             NonTensorData(torch.zeros(3), batch_size=[2], device="cpu"),
             NonTensorStack("b", NonTensorData(torch.zeros(3))),
+            NonTensorData(TensorDict(a=torch.zeros(3)), batch_size=[2]),
             _NonTensorDataWithExtra("a", extra=torch.zeros(2), batch_size=[2]),
+            _NonTensorDataWithExtra.from_tensordict(
+                TensorDict(extra=torch.zeros(2), batch_size=[2]), {"data": "a"}
+            ),
             TensorDict(batch_size=[2]),
         ):
             other = NonTensorData("a", batch_size=[2], device="meta")
