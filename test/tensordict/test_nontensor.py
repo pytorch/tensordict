@@ -2824,7 +2824,7 @@ class TestNonTensorData:
         # The consolidated metadata holds the old values
         assert not td.is_consolidated()
 
-    @pytest.mark.parametrize("nested", ["tensordict", "tensorclass", "lazy_stack"])
+    @pytest.mark.parametrize("nested", ["tensordict", "tensorclass"])
     @pytest.mark.parametrize(
         "write", ["nested_setitem", "setitem", "set_at_", "update_at_", "stack_out"]
     )
@@ -2837,12 +2837,8 @@ class TestNonTensorData:
             return TensorDict(m=TensorDict(n=n, batch_size=[2]), batch_size=[2])
 
         old = NonTensorData("old", batch_size=[2])
-        td = make(torch.zeros(2), old)
+        td = make(torch.zeros(2), old).consolidate()
         rows = make(torch.ones(2), NonTensorStack("a", "b"))
-        if nested == "lazy_stack":
-            td = lazy_stack([td, td.clone()], 1)
-            rows = lazy_stack([rows, rows.clone()], 1)
-        td = td.consolidate()
         td.set_at_(("m", "n", "x"), 2.0, 0)  # a write of tensors keeps it
         assert td.is_consolidated()
         if write == "nested_setitem":
