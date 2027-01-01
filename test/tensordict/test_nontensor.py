@@ -2875,6 +2875,35 @@ class TestNonTensorData:
         loaded = pickle.loads(pickle.dumps(td))
         assert loaded["n", "s"].tolist() == td["n", "s"].tolist() == [1.0, "old"]
 
+    @staticmethod
+    def _read_and_fill(td, queue):
+        queue.put(td["n", "s"].tolist())
+        td["n", "x"].fill_(2)
+
+    @pytest.mark.slow
+    @pytest.mark.parametrize("value", ["old", "new"])
+    def test_consolidated_nested_rows_spawn(self, value):
+        # #4375: the record made for the pickle was closed before the process
+        # that gets td as an argument opened it, and the process crashed
+        n = TensorDict(
+            x=torch.zeros(2), s=NonTensorData("old", batch_size=[2]), batch_size=[2]
+        )
+        td = TensorDict(n=n, batch_size=[2]).consolidate()
+        td.set_at_(("n", "s"), value, 0)
+        assert not td.is_consolidated()
+        ctx = mp.get_context("spawn")
+        queue = ctx.Queue()
+        process = ctx.Process(target=self._read_and_fill, args=(td, queue))
+        process.start()
+        try:
+            assert queue.get(timeout=60) == [value, "old"]
+            process.join(60)
+            assert process.exitcode == 0
+        finally:
+            process.kill()
+            process.join()
+        assert (td["n", "x"] == 2).all()
+
     def test_consolidated_stack_out_same_string(self):
         # #4375: torch.stack(out=) with the strings that td holds keeps the
         # consolidated record, so a pickled copy shares memory as before

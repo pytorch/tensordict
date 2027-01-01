@@ -210,8 +210,14 @@ def _reduce_td(data: TensorDict, shared: bool = False):
     consolidated = getattr(data, "_consolidated", None)
     if consolidated and consolidated.get("stale", False):
         # memmap_() or a non-tensor write made the consolidated state stale:
-        # consolidate again so that the pickle stays self-contained.
-        consolidated = data.consolidate(metadata=True)._consolidated
+        # consolidate again so that the pickle stays self-contained. Not for the
+        # arguments of a process that starts now: it would outlive the new
+        # storage, and it can share the memory of the entries (#4375).
+        consolidated = (
+            data.consolidate(metadata=True)._consolidated
+            if get_spawning_popen() is None
+            else None
+        )
     if consolidated and consolidated["metadata"] is not None:
         storage = consolidated["storage"]
         if (
