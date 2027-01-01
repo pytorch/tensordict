@@ -7900,8 +7900,12 @@ class NonTensorDataBase(TensorClass):
         td = self._tensordict
         fields = dict(self._non_tensordict)
         if td._is_shared or td._is_memmap:
-            # the value, not the object that holds it in shared memory
-            fields["data"] = self.data
+            try:
+                # the value, not the object that holds it in shared memory
+                fields["data"] = self.data
+            except (EOFError, OSError):
+                # the process that holds a shared dict or list has ended
+                return self
         result = type(self).__new__(type(self))
         object.__setattr__(result, "_tensordict", td._clone(recurse=False))
         object.__setattr__(result, "_non_tensordict", fields)
@@ -9209,11 +9213,17 @@ class NonTensorStack(LazyStackedTensorDict):
         """See ``NonTensorDataBase._new_entry``."""
         if not self.tensordicts:
             return self.clone(recurse=False)
-        return type(self)(
+        result = type(self)(
             *[td._new_entry() for td in self.tensordicts],
             stack_dim=self.stack_dim,
             stack_dim_name=self._td_dim_name,
         )
+        if self._is_vmapped:
+            # torch.vmap over the stack dim, which the constructor does not hide
+            result._hook_out, result._hook_in = self._hook_out, self._hook_in
+            result._is_vmapped, result._vmap_mark = True, self._vmap_mark
+            result._batch_size = self._batch_size
+        return result
 
     # Override: a NonTensorStack is its own materialized form.
     def contiguous(

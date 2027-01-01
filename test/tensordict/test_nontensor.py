@@ -27,7 +27,7 @@ import weakref
 from concurrent.futures import ThreadPoolExecutor
 from copy import copy as shallow_copy, deepcopy
 from dataclasses import dataclass
-from multiprocessing.managers import BaseProxy
+from multiprocessing.managers import BaseProxy, SyncManager
 from multiprocessing.sharedctypes import SynchronizedBase
 from types import SimpleNamespace
 from typing import Any
@@ -2603,6 +2603,40 @@ class TestNonTensorData:
             assert type(new) is type(old)
             assert new.data is old.data
         assert copy.get("a").extra == "extra"
+
+    @pytest.mark.parametrize("in_dim", [0, 1])
+    @pytest.mark.parametrize("locked", [False, True])
+    def test_to_tensordict_in_vmap(self, in_dim, locked):
+        # #4414: the new entry of to_tensordict() keeps the dim that vmap hides
+        names = [["a", "b", "c"], ["d", "e", "f"]]
+        stack = NonTensorStack(*[NonTensorStack(*row) for row in names])
+        td = TensorDict(x=torch.zeros(2, 3), name=stack, batch_size=[2, 3])
+        if locked:
+            td.lock_()
+
+        def copy(td):
+            result = td.to_tensordict()
+            assert result.get("name").batch_size == td.batch_size
+            return result
+
+        result = torch.vmap(copy, in_dims=in_dim, out_dims=in_dim)(td)
+        assert result.get("name").batch_size == torch.Size([2, 3])
+        assert result.get("name").tolist() == names
+        row = td[0]
+        result = torch.vmap(copy)(row)
+        assert result.get("name").batch_size == torch.Size([3])
+        assert result.get("name").tolist() == names[0]
+
+    def test_to_tensordict_shared_dict_of_ended_process(self):
+        # #4414: to_tensordict() reads the values of shared entries. It still
+        # copies the tensors if the process that holds such a value has ended
+        td = TensorDict(x=torch.zeros(2), a={"b": 1}, batch_size=[2]).share_memory_()
+        with SyncManager() as manager:
+            td.get("a")._non_tensordict["data"] = manager.dict(b=1)
+            assert td.to_tensordict()["a"] == {"b": 1}
+        with pytest.raises((EOFError, OSError)):
+            td["a"]
+        assert (td.to_tensordict()["x"] == td["x"]).all()
 
     def test_nontensorstack_tolist_convert_nodes(self):
         stack = NonTensorStack.from_list(["a", "b"])
