@@ -151,6 +151,7 @@ class _NeedsExtra(NonTensorData["skip_post_init_on_rebuild"]):
         super().__post_init__()
         if self.extra is None:
             raise ValueError("extra is missing")
+        object.__setattr__(self, "not_a_field", 1)
 
 
 @tensorclass
@@ -2603,6 +2604,7 @@ class TestNonTensorData:
             assert type(new) is type(old)
             assert new.data is old.data
         assert copy.get("a").extra == "extra"
+        assert copy.get("a").not_a_field == 1
 
     @pytest.mark.parametrize("in_dim", [0, 1])
     @pytest.mark.parametrize("locked", [False, True])

@@ -7907,6 +7907,9 @@ class NonTensorDataBase(TensorClass):
                 # the process that holds a shared dict or list has ended
                 return self
         result = type(self).__new__(type(self))
+        if type(self) is not NonTensorData:
+            # the attributes that a subclass sets besides its fields
+            result.__dict__.update(self.__dict__)
         object.__setattr__(result, "_tensordict", td._clone(recurse=False))
         object.__setattr__(result, "_non_tensordict", fields)
         return result
