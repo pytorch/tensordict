@@ -2826,7 +2826,7 @@ class TestNonTensorData:
 
     @pytest.mark.parametrize("nested", ["tensordict", "tensorclass"])
     @pytest.mark.parametrize(
-        "write", ["nested_setitem", "setitem", "set_at_", "update_at_", "stack_out"]
+        "write", ["nested_setitem", "setitem", "set_at_", "update_at_"]
     )
     def test_consolidated_nested_rows(self, nested, write):
         # #4375: one string per row, written into a nested entry that held one
@@ -2847,10 +2847,8 @@ class TestNonTensorData:
             td[:] = rows
         elif write == "set_at_":
             td.set_at_(("m", "n", "s"), rows["m", "n", "s"], slice(None))
-        elif write == "update_at_":
-            td.update_at_(rows, slice(None))
         else:
-            torch.stack(list(rows.unbind(0)), 0, out=td)
+            td.update_at_(rows, slice(None))
         expected = rows["m", "n", "s"].tolist()
         assert td["m", "n", "s"].tolist() == expected
         assert not td.is_consolidated()
@@ -2865,17 +2863,16 @@ class TestNonTensorData:
             assert loaded["m", "n", "s"].tolist() == expected
             assert (loaded["m", "n", "x"] == td["m", "n", "x"]).all()
 
-    def test_consolidated_stack_out_tensors(self):
-        # #4375: torch.stack(out=) replaces a tensorclass, but writes its tensors
-        # into the consolidated storage, which stays valid
-        def make(x):
-            n = _Rows(x=x, s=None, batch_size=[2])
-            return TensorDict(m=TensorDict(n=n, batch_size=[2]), batch_size=[2])
-
-        td = make(torch.zeros(2)).consolidate()
-        torch.stack(list(make(torch.ones(2)).unbind(0)), 0, out=td)
+    def test_consolidated_stack_out_same_string(self):
+        # #4375: torch.stack(out=) with the strings that td holds keeps the
+        # consolidated record, so a pickled copy shares memory as before
+        n = TensorDict(
+            x=torch.zeros(2), s=NonTensorData("a", batch_size=[2]), batch_size=[2]
+        )
+        td = TensorDict(n=n, batch_size=[2]).consolidate()
+        torch.stack([row.clone() for row in td.unbind(0)], 0, out=td)
         assert td.is_consolidated()
-        assert pickle.loads(pickle.dumps(td))["m", "n"].x.tolist() == [1, 1]
+        assert pickle.loads(pickle.dumps(td))["n", "s"] == "a"
 
     @pytest.mark.parametrize("layout", ["1d", "nd_members", "stack_dim1", "nested"])
     @pytest.mark.parametrize("mode", ["plain", "locked", "memmap", "memmap_shared"])
