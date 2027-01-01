@@ -15,7 +15,6 @@ import itertools
 import logging
 import math
 import multiprocessing.managers
-import operator
 import os
 import queue
 import re
@@ -5440,9 +5439,8 @@ class LinkedList(list):
     The methods that change the length of the list (``append``, ``extend``,
     ``insert``, ``pop``, ``remove``, ``clear`` and ``del``) change the list
     only, and unlink it from the tensordict: later item assignments no longer
-    write back. ``sort`` and ``reverse`` do the same if an item moves. A
-    :class:`LinkedList` compares equal to a list with the same items. If the
-    write to the tensordict raises, the list is unchanged.
+    write back. A :class:`LinkedList` compares equal to a list with the same
+    items. If the write to the tensordict raises, the list is unchanged.
     :meth:`tolist` returns a plain :class:`list` copy that is not linked to
     the tensordict, as :meth:`~tensordict.NonTensorStack.tolist` does.
     ``LinkedList(iterable)``, without ``td``, builds a list that is not
@@ -5532,23 +5530,6 @@ class LinkedList(list):
         """Removes every item and unlinks the list from the tensordict."""
         self._td = lambda: None
         return super().clear()
-
-    def sort(self, *, key: Callable | None = None, reverse: bool = False) -> None:
-        """Sorts the list in place, and unlinks it from the tensordict if an item moves."""
-        old = list(self)
-        try:
-            super().sort(key=key, reverse=reverse)
-        finally:
-            # also if key or a comparison raises, which can leave items moved
-            if any(map(operator.is_not, self, old)):
-                self._td = lambda: None
-
-    def reverse(self) -> None:
-        """Reverses the list in place, and unlinks it from the tensordict if an item moves."""
-        old = list(self)
-        super().reverse()
-        if any(map(operator.is_not, self, old)):
-            self._td = lambda: None
 
     def __delitem__(self, index: int) -> None:
         self._td = lambda: None

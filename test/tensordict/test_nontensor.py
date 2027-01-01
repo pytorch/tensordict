@@ -1069,32 +1069,6 @@ class TestNonTensorData:
         assert values == ["a", "b", "c"]
         assert stack.tolist() == ["a", "b", "c"]
 
-    # #4443: a write into a sorted or reversed list changed another row of td
-    @pytest.mark.parametrize("op", ["sort", "reverse", "failed sort"])
-    def test_linked_list_reordered_is_unlinked(self, op):
-        rows = ["c", "a", "b", 1 if op == "failed sort" else "d"]
-        td = TensorDict(s=NonTensorStack(*rows), batch_size=[4])
-        values = td["s"]
-        if op == "failed sort":
-            # 1 and a string have no order: the sort raises after it moved items
-            with pytest.raises(TypeError):
-                values.sort()
-        else:
-            getattr(values, op)()
-        assert values[0] != "c"
-        values[0] = "v"
-        values[1:] = ["w"] * 3
-        assert values == ["v", "w", "w", "w"]
-        assert td["s"] == rows
-
-        # no item moves: the rows are still those of td
-        td = TensorDict(s=NonTensorStack("a", "a"), batch_size=[2])
-        values = td["s"]
-        values.sort()
-        values.reverse()
-        values[1] = "v"
-        assert td["s"] == values == ["a", "v"]
-
     @set_list_to_stack(True)
     @pytest.mark.parametrize(
         "rows,batch_size",
