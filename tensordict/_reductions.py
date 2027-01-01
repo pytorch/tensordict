@@ -13,7 +13,7 @@ import tensordict.base as _td_base
 import torch
 from tensordict._lazy import LazyStackedTensorDict
 from tensordict._td import TensorDict
-from tensordict.tensorclass import NonTensorData, NonTensorStack
+from tensordict.tensorclass import _SharedState, NonTensorData, NonTensorStack
 from tensordict.utils import _is_tensorclass, _LockedSchema, _STR_DTYPE_TO_DTYPE
 from torch.compiler import is_compiling
 from torch.multiprocessing import get_sharing_strategy
@@ -260,6 +260,9 @@ copyreg.pickle(TensorDict, _reduce_td)
 reduction.register(LazyStackedTensorDict, _reduce_td_shared)
 
 copyreg.pickle(LazyStackedTensorDict, _reduce_td)
+
+# between processes, a state dict keeps the shared objects, which a file can't hold
+reduction.register(_SharedState, lambda state: (_SharedState, (dict(state),)))
 
 # torch.load(weights_only=True) only rebuilds allowlisted globals. Allowlist the
 # ones that the pickle of a tensordict references. None of them imports a module
