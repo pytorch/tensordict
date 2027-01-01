@@ -2348,7 +2348,10 @@ class _Serialization:
                 shared between the processes of the node, so that an in-place
                 write of a non-tensor entry in one process is seen by the
                 others. Many non-tensor leaves (for example a large stack of
-                non-tensor data) can use up the memory. Defaults to ``False``.
+                non-tensor data) can use up the memory. Keep a reference to the
+                tensordict in the process that made it while other processes use
+                it. Once it is freed, they can read or change the non-tensor
+                values of another tensordict. Defaults to ``False``.
             existsok (bool, optional): if ``False``, a file that already exists
                 at the path of a leaf raises a ``RuntimeError``. If ``True``,
                 it is overwritten. Defaults to ``True``.
@@ -2574,8 +2577,9 @@ class _Serialization:
                 returns a :class:`~tensordict.utils.TensorDictFuture` while
                 the threads write the files. Defaults to ``False``.
             share_non_tensor (bool, optional): if ``True``, non-tensor data is
-                shared between the processes of the node. Defaults to
-                ``False``.
+                shared between the processes of the node. Keep a reference to
+                the result while other processes use it (see
+                :meth:`~.memmap`). Defaults to ``False``.
             robust_key (bool, optional): if ``True``, keys are percent-encoded
                 in file names, so that every file stays inside ``prefix``.
                 Defaults to ``True``.
@@ -2674,7 +2678,10 @@ class _Serialization:
                 shared between the processes of the node, so that an in-place
                 write of a non-tensor entry in one process is seen by the
                 others. Many non-tensor leaves (for example a large stack of
-                non-tensor data) can use up the memory. Defaults to ``False``.
+                non-tensor data) can use up the memory. Keep a reference to the
+                result in the process that made it while other processes use it.
+                Once it is freed, they can read or change the non-tensor values
+                of another tensordict. Defaults to ``False``.
             existsok (bool, optional): if ``False``, a file that already exists
                 at the path of a leaf (or at the archive path) raises a
                 ``RuntimeError``. If ``True``, it is overwritten. Defaults to
@@ -2952,7 +2959,10 @@ class _Serialization:
                 shared between the processes of the node, so that an in-place
                 write of a non-tensor entry in one process is seen by the
                 others. Many non-tensor leaves (for example a large stack of
-                non-tensor data) can use up the memory. Defaults to ``False``.
+                non-tensor data) can use up the memory. Keep a reference to the
+                result in the process that made it while other processes use it.
+                Once it is freed, they can read or change the non-tensor values
+                of another tensordict. Defaults to ``False``.
             robust_key (bool, optional): if ``True``, keys are percent-encoded
                 in file and directory names (``"a/b"`` is written to
                 ``a%2Fb.memmap``), so that every file stays inside ``prefix``.
@@ -3219,6 +3229,13 @@ class _Serialization:
             the memory commit limit, so a file larger than RAM plus swap can
             fail to map with ``"r"``. With ``"r"``, :meth:`~.memmap_` without a
             prefix does not write back to ``prefix``.
+
+        .. note::
+            Only tensors are mapped: an in-place write of a string or another
+            non-tensor entry stays in memory, whatever the ``mode``. To write
+            these entries to the files of a directory too, load with the
+            default ``mode``, and call ``memmap_(prefix)`` on the result. For
+            an archive, save it again.
 
         .. note::
             An archive opened with ``mode="r+"`` must have uncompressed,

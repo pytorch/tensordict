@@ -23300,6 +23300,36 @@ print("done")
         assert obs.tolist() == [0.0, 1.0, 0.0]
 
     @pytest.mark.parametrize("op", ["masked_fill_", "setitem", "update_at_"])
+    @pytest.mark.parametrize("shared", [False, True])
+    def test_mask_is_copied_for_a_parameter_only_if_shared(
+        self, op, shared, monkeypatch
+    ):
+        # #4368: a parameter is never the mask itself, but can share its memory
+        mask = torch.tensor([True, False, True])
+        done = nn.Parameter(mask if shared else mask.clone(), requires_grad=False)
+        obs = nn.Parameter(torch.ones(3), requires_grad=False)
+        td = TensorDict(done=done, obs=obs, batch_size=[3])
+        value = td[:2].apply(torch.zeros_like)
+        clone = torch.Tensor.clone
+        copied = []
+
+        def counted(self, *args, **kwargs):
+            copied.append(self is mask)
+            return clone(self, *args, **kwargs)
+
+        monkeypatch.setattr(torch.Tensor, "clone", counted)
+        if op == "masked_fill_":
+            td.masked_fill_(mask, 0)
+        elif op == "setitem":
+            td[mask] = value
+        else:
+            td.update_at_(value, mask)
+        monkeypatch.undo()
+        assert any(copied) == shared
+        assert not td["done"].any()
+        assert td["obs"].tolist() == [0.0, 1.0, 0.0]
+
+    @pytest.mark.parametrize("op", ["masked_fill_", "setitem", "update_at_"])
     @pytest.mark.parametrize(
         "alias",
         [

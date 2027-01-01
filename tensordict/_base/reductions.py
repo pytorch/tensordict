@@ -30,10 +30,6 @@ from tensordict.base import (
 from tensordict.utils import _maybe_correct_neg_dim
 from torch import Tensor
 
-# dim=() reduces over every element, as in torch.sum(x, dim=()), except in
-# these reductions, which keep raising for it
-_NO_EMPTY_DIM_REDUCTIONS = frozenset({"max", "min", "cummax", "cummin", "quantile"})
-
 
 def _split_values_indices(result: TensorCollection, return_type: type) -> tuple:
     """Splits ``result``, whose leaves are ``values`` and ``indices`` entries, into a ``return_type`` of two tensordicts."""
@@ -914,6 +910,10 @@ class _Reductions:
             >>> td.prod(reduce=True)
             tensor(24.)
         """
+        if isinstance(dim, tuple) and not dim:
+            # ``dim=()`` reduces over every dim, as ``dim=None`` does, so
+            # the keepdim handling below must see it as such.
+            dim = None
         # without a dim, keepdim=True keeps every dim of each leaf, as sum does
         keep_all = bool(keepdim) and not reduce and (dim is None or dim is NO_DEFAULT)
         result = self._cast_reduction(
@@ -1490,13 +1490,15 @@ class _Reductions:
     ):
         TensorDict = _td_base._TENSORDICT_TYPE
 
-        if (
-            isinstance(dim, tuple)
-            and not dim
-            and reduction_name not in _NO_EMPTY_DIM_REDUCTIONS
-        ):
-            # dim=() reduces over all the elements, as in torch
-            dim = None
+        if isinstance(dim, tuple):
+            if not tuple_ok:
+                raise TypeError(
+                    f"{reduction_name}() takes an int dim, as torch.{reduction_name} does, "
+                    f"not the tuple {dim}."
+                )
+            if not dim:
+                # dim=() reduces over all the elements, as in torch
+                dim = None
         if dim is None and not keepdim:
             # dim=None reduces over all the elements, as an omitted dim does
             dim = NO_DEFAULT
@@ -1570,11 +1572,6 @@ class _Reductions:
                 q_dims = [q.shape[0]]
 
         dim_needs_proc = (dim is not NO_DEFAULT) and (dim not in ("feature",))
-        if isinstance(dim, tuple) and dim and not tuple_ok:
-            raise TypeError(
-                f"{reduction_name}() takes an int dim, as torch.{reduction_name} "
-                f"does, not the tuple {dim}."
-            )
         if dim_needs_proc:
             dim = _dims_as_tuple(dim, self.batch_dims, tuple_ok=tuple_ok)
             if not tuple_ok and dim is not None:
