@@ -4,6 +4,7 @@
 # LICENSE file in the root directory of this source tree.
 import argparse
 import enum
+import io
 import itertools
 import json
 import operator
@@ -7176,6 +7177,83 @@ def test_dataset_kwargs(tmpdir):
     assert "kwargs" not in vars(loaded)
     assert loaded._dataset_kwargs == {"compression": "gzip"}
     assert (loaded["b", "c"] == 0).all()
+    td.close()
+    loaded.close()
+
+
+def _state_0_13(td):
+    """The state of ``td`` as TensorDict 0.13 pickled it."""
+    state = td.__getstate__()
+    state["kwargs"] = state.pop("_dataset_kwargs")
+    # 0.13 and earlier had only the h5 backend, and named none
+    for name in (
+        "_backend",
+        "backend",
+        "_non_tensor_as_stack",
+        "_nested_parent",
+        "_last_op",
+        "_cache",
+    ):
+        del state[name]
+    return state
+
+
+class _Pickler013(pickle.Pickler):
+    """Pickles each h5 tensordict, also a nested one, as TensorDict 0.13 did."""
+
+    def reducer_override(self, obj):
+        if not isinstance(obj, PersistentTensorDict):
+            return NotImplemented
+        return object.__new__, (type(obj),), _state_0_13(obj)
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("mode", ["r", "r+"])
+def test_pickle_from_before_0_14(tmp_path, mode):
+    # #4440: the h5 pickles of TensorDict 0.1.1 to 0.13.0 raised
+    # KeyError: '_backend'. Nothing but the load holds the file.
+    path = tmp_path / "x.h5"
+    source = TensorDict(a=torch.arange(3), n=TensorDict(b=torch.ones(3)))
+    PersistentTensorDict.from_dict(source, path).close()
+    td = PersistentTensorDict(
+        filename=path, mode=mode, batch_size=[3], compression="gzip"
+    )
+    td["n"]  # the nested tensordicts that were read are pickled too
+    payload = io.BytesIO()
+    _Pickler013(payload).dump({"step": 1, "data": td})
+    td.close()
+    loaded = pickle.loads(payload.getvalue())["data"]
+    assert loaded.mode == mode
+    assert loaded.batch_size == loaded["n"].batch_size == (3,)
+    assert loaded["a"].tolist() == [0, 1, 2]
+    assert loaded["n", "b"].tolist() == loaded["n"]["b"].tolist() == [1.0] * 3
+    if mode == "r+":
+        loaded["a"] = torch.zeros(3, dtype=torch.int64)
+        loaded["n"]["b"] = torch.zeros(3)
+        loaded["n", "c"] = torch.zeros(3)
+        assert loaded.file["n/c"].compression == "gzip"
+        # a new pickle has the state of this release
+        payload = pickle.dumps(loaded)
+        loaded.close()
+        loaded = pickle.loads(payload)
+        assert (loaded.to_tensordict() == 0).all()
+    loaded.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_pickle_from_before_0_14_locking(tmp_path):
+    # #4440: the file is opened with the LOCKING of the class, as 0.13 did
+    class Unlocked(PersistentTensorDict):
+        LOCKING = False
+
+    td = Unlocked(filename=tmp_path / "x.h5", mode="w", batch_size=[3])
+    td["a"] = torch.ones(3)
+    td.close()
+    td = Unlocked(filename=tmp_path / "x.h5", batch_size=[3])
+    loaded = Unlocked.__new__(Unlocked)
+    loaded.__setstate__(_state_0_13(td))
+    assert loaded._backend.locking is False
+    assert (loaded["a"] == 1).all()
     td.close()
     loaded.close()
 
