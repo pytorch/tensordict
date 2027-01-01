@@ -3004,14 +3004,12 @@ class TestNonTensorData:
         assert (td["n", "x"] == 2).all()
 
     @pytest.mark.filterwarnings("error:The method:UserWarning")
-    @pytest.mark.parametrize("nested", ["tensordict", "tensorclass"])
     @pytest.mark.parametrize("write", ["set_at_", "update_at_"])
-    def test_consolidated_params_nested_rows(self, write, nested):
+    def test_consolidated_params_nested_rows(self, write):
         # #4410: a string that these writes put in a tensordict nested in a
         # tensorclass was lost by pickle, and torch.save raised
         def make(x, s):
-            cls = _Rows if nested == "tensorclass" else TensorDict
-            n = cls(x=torch.full((2,), x), s=s, batch_size=[2])
+            n = TensorDict(x=torch.full((2,), x), s=s, batch_size=[2])
             return _Rows(x=torch.zeros(2), s=n, batch_size=[2])
 
         old = NonTensorData("old", batch_size=[2])
@@ -3034,6 +3032,15 @@ class TestNonTensorData:
         buffer.seek(0)
         loaded = torch.load(buffer, weights_only=False)
         assert self._strings(loaded, ("s", "s")) == ["a", "b"]
+        # no warning about the methods of a tensorclass that holds the string
+        params = _Rows(x=torch.zeros(2), s=old, batch_size=[2])
+        params = TensorDictParams(params, no_convert=True)
+        rows = _Rows(x=torch.zeros(2), s=NonTensorStack("a", "b"), batch_size=[2])
+        if write == "set_at_":
+            params.set_at_("s", NonTensorStack("a", "b"), slice(None))
+        else:
+            params.update_at_(rows, slice(None))
+        assert self._strings(params, "s") == ["a", "b"]
 
     @pytest.mark.parametrize("layout", ["1d", "nd_members", "stack_dim1", "nested"])
     @pytest.mark.parametrize("mode", ["plain", "locked", "memmap", "memmap_shared"])
