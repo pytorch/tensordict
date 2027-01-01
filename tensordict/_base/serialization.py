@@ -761,6 +761,9 @@ def _load_non_tensor_stack(
         # its place, also in a locked tensordict, as set_at_ does.
         if td.is_locked:
             stack.lock_()
+        if not is_compiling():
+            # a lock parent can hold the consolidated record (#4375)
+            td._mark_consolidated_stale()
         td._set_str(key, stack, inplace=False, validated=False, ignore_lock=True)
 
 
@@ -2328,6 +2331,11 @@ class _Serialization:
         into its leaves in place, but you cannot add, remove or replace an
         entry. Once it is unlocked, :meth:`~.is_memmap` returns ``False``.
 
+        Two tensordicts can share a string or another non-tensor entry, as
+        after ``other = td.select("name")``. If both are saved in place, a
+        later write to it reaches only the directory of the second save,
+        without an error. Use ``td.select("name").clone()`` to avoid this.
+
         An entry named ``"shape"``, ``"device"`` or ``"_type"``, at any depth,
         is not restored by :meth:`~.load_memmap`, and writing it to a
         directory warns (see :meth:`~.memmap`).
@@ -2370,7 +2378,10 @@ class _Serialization:
                 shared between the processes of the node, so that an in-place
                 write of a non-tensor entry in one process is seen by the
                 others. Many non-tensor leaves (for example a large stack of
-                non-tensor data) can use up the memory. Defaults to ``False``.
+                non-tensor data) can use up the memory. Keep a reference to the
+                tensordict in the process that made it while other processes use
+                it. Once it is freed, they can read or change the non-tensor
+                values of another tensordict. Defaults to ``False``.
             existsok (bool, optional): if ``False``, a file that already exists
                 at the path of a leaf raises a ``RuntimeError``. If ``True``,
                 it is overwritten. Defaults to ``True``.
@@ -2461,6 +2472,7 @@ class _Serialization:
                 ),
                 existsok=existsok,
             )
+        nodes = []
         if not is_dynamo_compiling():
             # #3896: a TensorDictParams at any depth refuses an in-place
             # memmap before anything is written. Once the types are
@@ -2518,6 +2530,10 @@ class _Serialization:
                 if return_early and num_threads > 1:
                     return TensorDictFuture([], self)
                 return self
+            if prefix is None:
+                # The leaves can leave their folder (#4405), and the caches
+                # still hold its files: keep the writes that reach them
+                nodes = []
         if num_threads > 1:
             executor = _get_shared_executor(num_threads)
             futures = []
@@ -2542,10 +2558,10 @@ class _Serialization:
                 concurrent.futures.wait(futures)
                 raise
             if not return_early:
-                _finish_threaded_save(save, futures)
+                _finish_threaded_save(save, futures, nodes)
                 return result
             future = TensorDictFuture(futures, result)
-            future._on_result = lambda: _complete_save(save)
+            future._on_result = lambda: _complete_save(save, nodes)
             return future
         result, save = _memmap_top_level(
             self,
@@ -2559,7 +2575,7 @@ class _Serialization:
             existsok=existsok,
             robust_key=robust_key,
         )
-        _complete_save(save)
+        _complete_save(save, nodes)
         return _td_method(result, "lock_")()
 
     def save(
@@ -2607,8 +2623,9 @@ class _Serialization:
                 returns a :class:`~tensordict.utils.TensorDictFuture` while
                 the threads write the files. Defaults to ``False``.
             share_non_tensor (bool, optional): if ``True``, non-tensor data is
-                shared between the processes of the node. Defaults to
-                ``False``.
+                shared between the processes of the node. Keep a reference to
+                the result while other processes use it (see
+                :meth:`~.memmap`). Defaults to ``False``.
             robust_key (bool, optional): if ``True``, keys are percent-encoded
                 in file names, so that every file stays inside ``prefix``.
                 Defaults to ``True``.
@@ -2709,7 +2726,10 @@ class _Serialization:
                 shared between the processes of the node, so that an in-place
                 write of a non-tensor entry in one process is seen by the
                 others. Many non-tensor leaves (for example a large stack of
-                non-tensor data) can use up the memory. Defaults to ``False``.
+                non-tensor data) can use up the memory. Keep a reference to the
+                result in the process that made it while other processes use it.
+                Once it is freed, they can read or change the non-tensor values
+                of another tensordict. Defaults to ``False``.
             existsok (bool, optional): if ``False``, a file that already exists
                 at the path of a leaf (or at the archive path) raises a
                 ``RuntimeError``. If ``True``, it is overwritten. Defaults to
@@ -2987,7 +3007,10 @@ class _Serialization:
                 shared between the processes of the node, so that an in-place
                 write of a non-tensor entry in one process is seen by the
                 others. Many non-tensor leaves (for example a large stack of
-                non-tensor data) can use up the memory. Defaults to ``False``.
+                non-tensor data) can use up the memory. Keep a reference to the
+                result in the process that made it while other processes use it.
+                Once it is freed, they can read or change the non-tensor values
+                of another tensordict. Defaults to ``False``.
             robust_key (bool, optional): if ``True``, keys are percent-encoded
                 in file and directory names (``"a/b"`` is written to
                 ``a%2Fb.memmap``), so that every file stays inside ``prefix``.
@@ -3254,6 +3277,13 @@ class _Serialization:
             the memory commit limit, so a file larger than RAM plus swap can
             fail to map with ``"r"``. With ``"r"``, :meth:`~.memmap_` without a
             prefix does not write back to ``prefix``.
+
+        .. note::
+            Only tensors are mapped: an in-place write of a string or another
+            non-tensor entry stays in memory, whatever the ``mode``. To write
+            these entries to the files of a directory too, load with the
+            default ``mode``, and call ``memmap_(prefix)`` on the result. For
+            an archive, save it again.
 
         .. note::
             An archive opened with ``mode="r+"`` must have uncompressed,

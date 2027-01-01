@@ -2162,6 +2162,9 @@ class TensorDict(TensorDictBase):
                         value = value.empty(batch_size=())
                     dest_val[idx] = value
                 if dest_val is not dest:
+                    if not is_compiling():
+                        # a lock parent can hold the consolidated record (#4375)
+                        self._mark_consolidated_stale()
                     self._set_str(
                         key,
                         dest_val,
@@ -2198,6 +2201,9 @@ class TensorDict(TensorDictBase):
             # so it is legitimate (there is no in-place modification of a tensor
             # that was expected to happen but didn't).
             # For this reason we can ignore the locked attribute of the td.
+            if not is_compiling():
+                # a lock parent can hold the consolidated record (#4375)
+                self._mark_consolidated_stale()
             self._set_str(
                 key,
                 tensor_out,

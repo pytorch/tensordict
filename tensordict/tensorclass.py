@@ -3335,11 +3335,17 @@ def _memmap_(
     share_non_tensor: bool = False,
     existsok: bool = True,
     robust_key,
-    non_tensordict: dict | None = None,
 ):
-    if non_tensordict is None:
-        non_tensordict = self._non_tensordict
-    _non_tensordict = dict(non_tensordict)
+    _non_tensordict = dict(self._non_tensordict)
+    if isinstance(self, NonTensorDataBase) and self._metadata is not None:
+        # memmap_prefix, memmaped and _share_non_tensor describe the current
+        # memmap, not the data: leave them out of meta.json (memmap_prefix is
+        # a Path, which would be pickled into other.pickle).
+        _non_tensordict["_metadata"] = {
+            key: value
+            for key, value in self._metadata.items()
+            if key not in ("memmap_prefix", "memmaped", "_share_non_tensor")
+        } or None
     cls = type(self)
 
     if not memmaped and prefix is not None:
@@ -6524,13 +6530,15 @@ def _in_own_folder(self, non_tensor: dict[str, Any]) -> dict[str, Any]:
     non_tensor["_metadata"] = {**metadata, "_share_non_tensor": shares}
     if "data" in non_tensor:
         value = _from_shared_nontensor(non_tensor["data"])
-        if value is not non_tensor["data"]:
-            if shares:
-                # not the object of self, which other rows of the entry can hold
-                value = _share_memory_nontensor(value, manager=None)
-        elif shares and _holds_unchanged(own["data"], value):
-            _update_shared_nontensor(own["data"], value)
+        plain = value is non_tensor["data"]
+        # Other processes read the object of self, so keep it (#4392). A row,
+        # which has no folder, holds that of the whole entry: it gets its own.
+        keep = plain or self._tensordict._memmap_prefix is not None
+        if shares and keep and _holds_unchanged(own["data"], value):
+            _update_shared_nontensor(own["data"], value, clear=False)
             value = own["data"]
+        elif shares and not plain:
+            value = _share_memory_nontensor(value, manager=None)
         # another plain value stays as it is, and the write that follows in the
         # parent raises
         non_tensor["data"] = value
@@ -7683,22 +7691,26 @@ class NonTensorDataBase(TensorClass):
                     )
                 share_non_tensor = self._metadata["_share_non_tensor"]
                 if share_non_tensor:
-                    _update_shared_nontensor(self._non_tensordict["data"], data)
+                    _update_shared_nontensor(
+                        self._non_tensordict["data"], data, clear=False
+                    )
                 else:
                     self._non_tensordict["data"] = data
-                # Force json update by setting is memmap to False
                 if not _is_memmaped_from_above and "memmap_prefix" in self._metadata:
-                    self._tensordict._is_memmap = False
-                    self._memmap_(
-                        prefix=self._metadata["memmap_prefix"],
-                        copy_existing=False,
-                        executor=None,
-                        futures=None,
-                        inplace=True,
-                        like=False,
-                        share_non_tensor=share_non_tensor,
-                        robust_key=True,
+                    # A failed write leaves an entry that is not shared not
+                    # memory-mapped, as before. A shared one stays so, and a
+                    # thread that reads it meanwhile gets the value.
+                    self._tensordict._is_memmap = share_non_tensor
+                    # Write the files only. self._memmap_ would also put a new
+                    # shared object in the entry and free the old one, which
+                    # other processes still read (#4392).
+                    own_prefix = self._tensordict._memmap_prefix
+                    _memmap_(
+                        self, prefix=self._metadata["memmap_prefix"], robust_key=True
                     )
+                    if share_non_tensor:
+                        # None marks a row, which has no folder: see _in_own_folder
+                        self._tensordict._memmap_prefix = own_prefix
                 return self
             elif not inplace and self.is_locked:
                 raise RuntimeError(_LOCK_ERROR)
@@ -8142,17 +8154,6 @@ class NonTensorDataBase(TensorClass):
             _metadata["memmap_prefix"] = prefix
             _metadata["memmaped"] = memmaped
 
-        # memmap_prefix, memmaped and _share_non_tensor describe the current
-        # memmap, not the data: leave them out of meta.json (memmap_prefix is
-        # a Path, which would be pickled into other.pickle).
-        non_tensordict = dict(self._non_tensordict)
-        if self._metadata is not None:
-            non_tensordict["_metadata"] = {
-                key: value
-                for key, value in self._metadata.items()
-                if key not in ("memmap_prefix", "memmaped", "_share_non_tensor")
-            } or None
-
         out = _memmap_(
             self,
             prefix=prefix,
@@ -8165,7 +8166,6 @@ class NonTensorDataBase(TensorClass):
             share_non_tensor=share_non_tensor,
             existsok=existsok,
             robust_key=robust_key,
-            non_tensordict=non_tensordict,
         )
         _metadata["_share_non_tensor"] = share_non_tensor
         out._non_tensordict["_metadata"] = _metadata
@@ -9291,8 +9291,9 @@ class NonTensorStack(LazyStackedTensorDict):
         share_non_tensor: bool = False,
         existsok: bool = True,
         robust_key,
+        replace: bool = False,
     ) -> T:
-
+        # replace: delete all else that the folder at prefix holds
         memmaped_leaves = memmaped
         if not memmaped and prefix is not None:
             memmaped_leaves = True
@@ -9318,6 +9319,9 @@ class NonTensorStack(LazyStackedTensorDict):
                     # pickled leaves the files on disk as they were.
                     pickled = pickle.dumps(data)
                 json_str = json.dumps(jsondict, separators=(",", ":")).encode("utf-8")
+                if replace:
+                    _replace_stack_files(prefix, pickled, json_str)
+                    return
                 if pickled is not None:
                     with open(prefix / "pickle.pkl", "wb") as f:
                         f.write(pickled)
@@ -9528,8 +9532,7 @@ class NonTensorStack(LazyStackedTensorDict):
         if isinstance(input_dict_or_td, NonTensorStack) and (
             inplace or not self.is_locked
         ):
-            # Check the row count before any row is written or the memmap
-            # folder is removed
+            # Check the row count before any row is written
             sources = input_dict_or_td.unbind(self.stack_dim)
             if len(sources) != len(self.tensordicts):
                 raise ValueError(
@@ -9547,9 +9550,13 @@ class NonTensorStack(LazyStackedTensorDict):
                 )
             # this is the only way break_on_memmap is False
             break_on_memmap = False
-            # remove memmap
-            if self._path_to_memmap.exists():
-                shutil.rmtree(self._path_to_memmap)
+            # _memmap_ replaces the files once the new rows are serialized. A link
+            # or a read-only folder raises here, before any row changes.
+            path = self._path_to_memmap
+            if path.exists() and (
+                path.is_symlink() or not os.access(path, os.R_OK | os.W_OK | os.X_OK)
+            ):
+                shutil.rmtree(path)
             memmap = True
         if is_tensorclass(input_dict_or_td):
             input_dict_or_td = input_dict_or_td._tensordict
@@ -9570,7 +9577,10 @@ class NonTensorStack(LazyStackedTensorDict):
                 )
             if memmap:
                 self._memmap_(
-                    prefix=self._path_to_memmap, inplace=True, robust_key=True
+                    prefix=self._path_to_memmap,
+                    inplace=True,
+                    robust_key=True,
+                    replace=True,
                 )
         else:
             raise NotImplementedError(
@@ -10130,12 +10140,72 @@ def _holds_shared_value(nontensor, value) -> bool:
     )
 
 
-def _update_shared_nontensor(nontensor, val):
+def _replace_stack_files(folder: Path, pickled: bytes | None, json_str: bytes) -> None:
+    """Makes the files of a NonTensorStack the only content of ``folder``.
+
+    Each file is written under a name of its own and moved into place, so with
+    one writer the folder loads at every moment, and with several once all of
+    them are done (#4398). ``meta.json`` must not name a missing
+    ``pickle.pkl``: a write that deletes it writes ``meta.json`` again, and one
+    that misses it writes both again.
+    """
+    files = {"meta.json": json_str}
+    if pickled is not None:
+        files = {"pickle.pkl": pickled, **files}
+    tmp = folder / f".{os.urandom(8).hex()}.tmp"
+
+    def put(name):
+        while True:
+            with open(tmp, "wb") as f:
+                f.write(files[name])
+            try:
+                return os.replace(tmp, folder / name)
+            except FileNotFoundError:
+                # Another write deleted tmp. If the folder is gone, open raises.
+                pass
+
+    try:
+        found = set()
+        while not files.keys() <= found:
+            for name in files:
+                put(name)
+            found = set(os.listdir(folder))
+        for name in found - files.keys():
+            # Not strict: the rows are saved, and another write can be faster
+            try:
+                os.unlink(folder / name)
+            except OSError:
+                shutil.rmtree(folder / name, ignore_errors=True)
+        if pickled is None and "pickle.pkl" in found:
+            put("meta.json")
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _update_shared_nontensor(nontensor, val, *, clear=True):
+    """Writes ``val`` into ``nontensor``, an object in shared memory.
+
+    With ``clear=False``, a dict is not cleared first. Each call is one request
+    to the manager, and another process that reads in between would get an
+    empty dict (#4392). Its keys then keep their order, and each key that
+    ``val`` lacks costs a request.
+    """
     if isinstance(nontensor, multiprocessing.managers.ListProxy):
         # read val first: it can be nontensor itself
         nontensor[:] = list(_from_shared_nontensor(val))
     elif isinstance(nontensor, multiprocessing.managers.DictProxy):
         val = dict(_from_shared_nontensor(val))
+        if val and not clear:
+            nontensor.update(val)
+            if len(nontensor) == len(val):
+                return
+            for key in nontensor.keys():
+                if key not in val:
+                    nontensor.pop(key, None)
+            if len(nontensor) == len(val):
+                return
+            # a key does not equal its copy in the manager, such as NaN
         nontensor.clear()
         nontensor.update(val)
     elif isinstance(nontensor, multiprocessing.sharedctypes.Synchronized):

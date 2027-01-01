@@ -140,6 +140,19 @@ except when ``memmap`` or ``save`` writes a ``.tdz`` archive.
 You can write into its tensors in place, but you cannot add, remove, or
 replace an entry (see :ref:`keys-locking`).
 
+Two tensordicts can share a string or another non-tensor entry, for example
+after ``other = td.select("name")``. If you save both with ``memmap_``, a later
+write to that entry through either one changes only the directory of the second
+save. The first directory keeps the old value, and there is no error. Tensors
+are not affected. To avoid this, save a copy made with ``clone()``:
+
+  >>> td = TensorDict(a=torch.zeros(3), name="old", batch_size=[3])
+  >>> other = td.select("name").clone()
+  >>> _ = td.memmap_(root / "first"), other.memmap_(root / "second")
+  >>> _ = td.update_({"name": "new"})
+  >>> [TensorDict.load_memmap(root / d)["name"] for d in ("first", "second")]
+  ['new', 'old']
+
 To write several files at the same time, pass ``num_threads``. Threads make
 the save faster when the tensordict has a few large leaves, and slower when
 it has many small ones. In one measurement, ``num_threads=4`` saved the
@@ -232,6 +245,23 @@ the default mode changes the file:
   >>> _ = writer["a"].add_(1)
   >>> TensorDict.load_memmap(root / "data")["a"]
   MemoryMappedTensor([1., 1., 1.])
+
+The ``mode`` applies to tensors only. After ``load_memmap``, a write to a
+string or another non-tensor entry stays in memory. To write these entries to
+the files of a directory too, load with the default mode. Then call
+:meth:`~tensordict.TensorDictBase.memmap_` with the same path:
+
+  >>> _ = TensorDict(a=torch.zeros(3), name="old", batch_size=[3]).save(root / "named")
+  >>> writer = TensorDict.load_memmap(root / "named").memmap_(root / "named")
+  >>> _ = writer.update_(TensorDict(a=torch.ones(3), name="new", batch_size=[3]))
+  >>> TensorDict.load_memmap(root / "named")["name"]
+  'new'
+
+Here, ``memmap_`` copies no tensor, because each one already maps its file. It
+locks the tensordict. Let only one process write the strings of a directory:
+if two processes each write one row, one of the rows can be lost. Don't load
+the directory during such a write, because ``load_memmap`` can raise an error.
+To change a string in an archive, save the archive again.
 
 In-place writes into a directory loaded with ``mode="r"`` stay in the memory
 of the process that made them. Pickling it, as :mod:`multiprocessing` queues
