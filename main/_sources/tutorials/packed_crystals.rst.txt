@@ -62,7 +62,7 @@ What you will learn:
  .. code-block:: none
 
 
-    <torch._C.Generator object at 0x7f6ec11a2930>
+    <torch._C.Generator object at 0x7f02a2ba6930>
 
 
 
@@ -421,7 +421,7 @@ Further reading
 
 .. rst-class:: sphx-glr-timing
 
-   **Total running time of the script:** (0 minutes 4.951 seconds)
+   **Total running time of the script:** (0 minutes 4.896 seconds)
 
 
 .. _sphx_glr_download_tutorials_packed_crystals.py:
