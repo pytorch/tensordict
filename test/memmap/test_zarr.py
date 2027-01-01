@@ -2327,10 +2327,15 @@ class TestZarrNonTensor:
         assert ztd[key].tolist() == 0.5
 
     # #4328: a write that selects nothing returns, and a bad index, a value that
-    # does not fit and a read-only store keep their own errors
+    # does not fit, a nested tensordict and a read-only store keep their own errors
     def test_set_tensor_over_nontensor_other_errors(self, tmp_path):
         path = tmp_path / "s.zarr"
-        ztd = TensorDict(a=torch.zeros(3), s="hello").to_zarr(path)
+        n = TensorDict(b=torch.ones(3))
+        ztd = TensorDict(a=torch.zeros(3), s="hello", n=n).to_zarr(path)
+        # zarr 3.1.1 raises an AssertionError
+        with pytest.raises((TypeError, AssertionError)):
+            ztd["n"] = torch.zeros(3)
+        assert ztd["n", "b"].tolist() == [1.0, 1.0, 1.0]
         mask = torch.zeros(7, dtype=torch.bool)
         for idx in (slice(0, 0), mask):
             assert ztd.set_at_("s", torch.tensor(7.0), idx) is ztd

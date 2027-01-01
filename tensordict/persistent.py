@@ -1772,8 +1772,9 @@ class _ZarrBackend(_PersistentBackend):
                 value = np.zeros((), dtype=dtype)
         shape = self._check_fits(node, idx, value)
         if (
-            # perf: the bytes of a non-tensor value are 1D uint8, most entries not
-            node.ndim == 1
+            # perf: the bytes of a non-tensor value are 1D uint8, most entries not.
+            # A group, which holds a tensordict, has no ndim
+            getattr(node, "ndim", None) == 1
             and node.dtype == np.uint8
             and not isinstance(value, _ZarrNonTensorPayload)
             and self._non_tensor_marker(node) is not None
