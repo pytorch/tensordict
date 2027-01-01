@@ -2657,7 +2657,7 @@ class TestNonTensorData:
             reader = threading.Thread(target=read, daemon=True)
             reader.start()
             reader.join(60)
-        assert results == [[value, value] if rows else value]
+        assert results == [[value, value]]
 
     @pytest.mark.parametrize("share", ["share_memory_", "memmap_"])
     def test_to_tensordict_shared_object_of_user(self, share):
@@ -2672,8 +2672,8 @@ class TestNonTensorData:
         )
         getattr(td, share)()
         copy = td.to_tensordict()
-        for key in ("number", "not_utf8"):
-            assert copy.get(key) is td.get(key)
+        for key, value in (("number", number), ("not_utf8", not_utf8)):
+            assert copy.get(key)._non_tensordict["data"] is value
 
     def test_nontensorstack_tolist_convert_nodes(self):
         stack = NonTensorStack.from_list(["a", "b"])
