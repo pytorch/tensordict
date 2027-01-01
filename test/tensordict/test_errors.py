@@ -1080,7 +1080,7 @@ class TestLock:
 
     def test_lock_cache_memmap_of_partly_saved_stack(self):
         # #4399: is_memmap() raises for such a stack, but memmap_() does not
-        td = lazy_stack([TensorDict(x=torch.zeros(2)) for _ in range(2)])
+        td = lazy_stack([TensorDict(x=torch.zeros(2), device="cpu") for _ in "ab"])
         td[0].memmap_()
         td.lock_()
         td + 1
