@@ -3032,6 +3032,12 @@ class TestNonTensorData:
         buffer.seek(0)
         loaded = torch.load(buffer, weights_only=False)
         assert self._strings(loaded, ("s", "s")) == ["a", "b"]
+        # any write rebuilds the strings of a lazy stack: equal ones keep the record
+        n = lazy_stack([make(0.0, old).s, make(0.0, old).s], 1)
+        params = _Rows(x=torch.zeros(2), s=n, batch_size=[2]).consolidate()
+        params = TensorDictParams(params, no_convert=True)
+        params.set_at_(("s", "x"), 3.0, 0)
+        assert params._param_td.is_consolidated()
         # no warning about the methods of a tensorclass that holds the string
         params = _Rows(x=torch.zeros(2), s=old, batch_size=[2])
         params = TensorDictParams(params, no_convert=True)
