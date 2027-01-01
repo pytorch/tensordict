@@ -7900,11 +7900,10 @@ class NonTensorDataBase(TensorClass):
         td = self._tensordict
         fields = dict(self._non_tensordict)
         if td._is_shared or td._is_memmap:
-            try:
-                # the value, not the object that holds it in shared memory
-                fields["data"] = self.data
-            except (EOFError, OSError):
-                # the process that holds a shared dict or list has ended
+            _own_shared_value(self, fields)
+            if isinstance(fields.get("data"), _SHARED_VALUE_TYPES):
+                # a dict or list that another process holds (#4039), or a shared
+                # object of the user
                 return self
         result = type(self).__new__(type(self))
         if type(self) is not NonTensorData:

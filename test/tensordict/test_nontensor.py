@@ -2626,7 +2626,7 @@ class TestNonTensorData:
             assert result.get("name").tolist() == expected
 
     def test_to_tensordict_shared_dict_of_ended_process(self):
-        # #4414: to_tensordict() reads the values of shared entries. It still
+        # #4414: to_tensordict() does not read a shared dict or list. It still
         # copies the tensors if the process that holds such a value has ended
         entry = NonTensorData({"b": 1}, batch_size=[2])
         td = TensorDict(x=torch.zeros(2), a=entry, batch_size=[2]).share_memory_()
@@ -2636,6 +2636,44 @@ class TestNonTensorData:
         with pytest.raises((EOFError, OSError)):
             td["a"]
         assert (td.to_tensordict()["x"] == td["x"]).all()
+
+    @pytest.mark.parametrize("rows", [False, True], ids=["one_value", "rows"])
+    @pytest.mark.parametrize("value", ["abc", 3], ids=["str", "int"])
+    def test_to_tensordict_shared_value_lock_held(self, value, rows):
+        # #4414: to_tensordict() does not wait for the lock of a shared value,
+        # which a process that was killed can hold forever
+        entry = NonTensorData(value, batch_size=[2])
+        if rows:
+            entry = NonTensorStack(*entry.unbind(0))
+        td = TensorDict(v=entry, batch_size=[2]).share_memory_()
+        entry = td.get("v")
+        entry = entry.tensordicts[0] if rows else entry
+        results = []
+
+        def read():
+            results.append(td.to_tensordict().get("v").tolist())
+
+        with entry._non_tensordict["data"].get_lock():
+            reader = threading.Thread(target=read, daemon=True)
+            reader.start()
+            reader.join(60)
+        assert results == [[value, value] if rows else value]
+
+    @pytest.mark.parametrize("share", ["share_memory_", "memmap_"])
+    def test_to_tensordict_shared_object_of_user(self, share):
+        # #4414: to_tensordict() raised for an object of the user that is the
+        # value of a MetaData[T], or whose bytes are not a string
+        number, not_utf8 = mp.Value("i", 3), mp.Array("c", b"\xff\xfe")
+        td = TensorDict(
+            x=torch.zeros(4),
+            number=MetaData[type(number)](number, batch_size=[4]),
+            not_utf8=NonTensorData(not_utf8, batch_size=[4]),
+            batch_size=[4],
+        )
+        getattr(td, share)()
+        copy = td.to_tensordict()
+        for key in ("number", "not_utf8"):
+            assert copy.get(key) is td.get(key)
 
     def test_nontensorstack_tolist_convert_nodes(self):
         stack = NonTensorStack.from_list(["a", "b"])
