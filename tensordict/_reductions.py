@@ -212,11 +212,12 @@ def _reduce_td(data: TensorDict, shared: bool = False):
         # memmap_() or a non-tensor write made the consolidated state stale:
         # consolidate again so that the pickle stays self-contained. Not for the
         # arguments of a process that starts now: it would outlive the new
-        # storage, and it can share the memory of the entries (#4375).
+        # storage, and it can share the memory of the entries (#4375). A
+        # torch.save in the __getstate__ of an argument is not shared.
         consolidated = (
-            data.consolidate(metadata=True)._consolidated
-            if get_spawning_popen() is None
-            else None
+            None
+            if shared and get_spawning_popen() is not None
+            else data.consolidate(metadata=True)._consolidated
         )
     if consolidated and consolidated["metadata"] is not None:
         storage = consolidated["storage"]

@@ -2875,9 +2875,23 @@ class TestNonTensorData:
         loaded = pickle.loads(pickle.dumps(td))
         assert loaded["n", "s"].tolist() == td["n", "s"].tolist() == [1.0, "old"]
 
+    class _SavesItself:
+        """An argument of a process that pickles its tensordict by torch.save."""
+
+        def __init__(self, td):
+            self.td = td
+
+        def __getstate__(self):
+            buffer = io.BytesIO()
+            torch.save(self.td, buffer)
+            return buffer.getvalue()
+
+        def __setstate__(self, state):
+            self.td = torch.load(io.BytesIO(state), weights_only=False)
+
     @staticmethod
-    def _read_and_fill(td, queue):
-        queue.put(td["n", "s"].tolist())
+    def _read_and_fill(td, saved, queue):
+        queue.put((td["n", "s"].tolist(), saved.td["n", "s"].tolist()))
         td["n", "x"].fill_(2)
 
     @pytest.mark.slow
@@ -2893,10 +2907,11 @@ class TestNonTensorData:
         assert not td.is_consolidated()
         ctx = mp.get_context("spawn")
         queue = ctx.Queue()
-        process = ctx.Process(target=self._read_and_fill, args=(td, queue))
+        saved = self._SavesItself(td)
+        process = ctx.Process(target=self._read_and_fill, args=(td, saved, queue))
         process.start()
         try:
-            assert queue.get(timeout=60) == [value, "old"]
+            assert queue.get(timeout=60) == ([value, "old"], [value, "old"])
             process.join(60)
             assert process.exitcode == 0
         finally:
