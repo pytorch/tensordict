@@ -2866,6 +2866,15 @@ class TestNonTensorData:
             assert loaded["m", "n", "s"].tolist() == expected
             assert (loaded["m", "n", "x"] == td["m", "n", "x"]).all()
 
+    def test_consolidated_nested_tensor_in_row(self):
+        # #4375: a tensor written into one row also replaces the entry
+        n = TensorDict(s=NonTensorData("old", batch_size=[2]), batch_size=[2])
+        td = TensorDict(n=n, batch_size=[2]).consolidate()
+        td.set_at_(("n", "s"), torch.tensor(1.0), 0)
+        assert not td.is_consolidated()
+        loaded = pickle.loads(pickle.dumps(td))
+        assert loaded["n", "s"].tolist() == td["n", "s"].tolist() == [1.0, "old"]
+
     def test_consolidated_stack_out_same_string(self):
         # #4375: torch.stack(out=) with the strings that td holds keeps the
         # consolidated record, so a pickled copy shares memory as before
