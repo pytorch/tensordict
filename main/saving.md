@@ -113,6 +113,21 @@ except when `memmap` or `save` writes a `.tdz` archive.
 You can write into its tensors in place, but you cannot add, remove, or
 replace an entry (see [Locking and temporary changes](concepts/keys.html#keys-locking)).
 
+Two tensordicts can share a string or another non-tensor entry, for example
+after `other = td.select("name")`. If you save both with `memmap_`, a later
+write to that entry through either one changes only the directory of the second
+save. The first directory keeps the old value, and there is no error. Tensors
+are not affected. To avoid this, save a copy made with `clone()`:
+
+```
+>>> td = TensorDict(a=torch.zeros(3), name="old", batch_size=[3])
+>>> other = td.select("name").clone()
+>>> _ = td.memmap_(root / "first"), other.memmap_(root / "second")
+>>> _ = td.update_({"name": "new"})
+>>> [TensorDict.load_memmap(root / d)["name"] for d in ("first", "second")]
+['new', 'old']
+```
+
 To write several files at the same time, pass `num_threads`. Threads make
 the save faster when the tensordict has a few large leaves, and slower when
 it has many small ones. In one measurement, `num_threads=4` saved the
