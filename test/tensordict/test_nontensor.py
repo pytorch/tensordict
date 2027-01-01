@@ -6441,9 +6441,9 @@ class TestNonTensorData:
     @pytest.mark.parametrize("value", [{"k": 1}, [1]], ids=["dict", "list"])
     @pytest.mark.parametrize("error", [KeyboardInterrupt, TimeoutError])
     def test_shared_dict_after_interrupted_request(self, tmp_path, call, value, error):
-        # An exception, such as one of Ctrl-C, that came while a shared dict or list
-        # was read or written left the answer unread. Each later read in the thread
-        # then returned the value of the one before it
+        # #4432: an exception, such as one of Ctrl-C, that came while a shared dict or
+        # list was read or written left the answer unread. Each later read in the
+        # thread then returned the value of the one before it
         entries = {"a": value, "b": {"k": 2}, "c": [3]}
         td = TensorDict({k: NonTensorData(v) for k, v in entries.items()})
         td.share_memory_()
@@ -6466,8 +6466,8 @@ class TestNonTensorData:
             assert td["c"] == entries["c"]
 
     def test_shared_list_after_interrupted_slow_write(self):
-        # The process with the values still carries out a write that was cut short:
-        # it must not replace the value of a later write
+        # #4432: the process with the values still carries out a write that was cut
+        # short: it must not replace the value of a later write
         class Slow:
             def __reduce__(self):
                 return time.sleep, (1,)
