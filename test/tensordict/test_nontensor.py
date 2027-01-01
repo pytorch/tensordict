@@ -139,6 +139,20 @@ class _Rows(TensorClass):
     s: Any
 
 
+class _Named(TensorClass):
+    x: torch.Tensor
+    name: Any
+
+
+class _NeedsExtra(NonTensorData["skip_post_init_on_rebuild"]):
+    extra: Any = None
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.extra is None:
+            raise ValueError("extra is missing")
+
+
 @tensorclass
 class _NonTensorDataWithExtra(NonTensorData):
     extra: Any = None
@@ -2536,6 +2550,59 @@ class TestNonTensorData:
         # a NonTensorStack is already the dense form of its data
         assert stack.to_tensordict() is stack
         assert stack.to_tensordict(retain_none=True) is stack
+
+    @pytest.mark.parametrize("write_to", ["source", "copy"])
+    @pytest.mark.parametrize("rows", [False, True], ids=["one_string", "rows"])
+    @pytest.mark.parametrize(
+        "kind", ["plain", "nested", "locked", "shared", "lazy", "tensorclass"]
+    )
+    def test_to_tensordict_then_update_strings(self, kind, rows, write_to):
+        # #4414: the result of to_tensordict() held the entry of the source, so
+        # that update_() on one of them changed the string of the other too
+        def make(x, *names):
+            name = NonTensorStack(*names) if rows else names[0]
+            td = TensorDict(x=torch.full((2,), x), name=name, batch_size=[2])
+            if kind == "nested":
+                return TensorDict(nested=td, batch_size=[2])
+            if kind == "lazy":
+                return lazy_stack([td, td.clone()])
+            if kind == "tensorclass":
+                return _Named.from_tensordict(td)
+            return td
+
+        source, new = make(0.0, "old", "older"), make(1.0, "new", "newer")
+        expected, expected_new = source.to_dict(), new.to_dict()
+        if kind == "locked":
+            source.lock_()
+        elif kind == "shared":
+            source.share_memory_()
+        copy = source.to_tensordict()
+        written, other = (source, copy) if write_to == "source" else (copy, source)
+        written.update_(new)
+
+        def strings(tree):
+            tree = tree.get("nested", tree)
+            return tree["name"]
+
+        assert strings(written.to_dict()) == strings(expected_new)
+        assert strings(other.to_dict()) == strings(expected)
+
+    def test_to_tensordict_keeps_value_and_subclass(self):
+        # #4414: to_tensordict() makes a new entry. It does not copy the value,
+        # which clone() cannot do here, and it does not build the subclass
+        # again, which would raise without the extra field
+        value = [threading.Lock()]
+        entry = _NeedsExtra(value, extra="extra", batch_size=[2])
+        td = TensorDict(a=entry, b=NonTensorStack(value, entry[0]), batch_size=[2])
+        copy = td.to_tensordict()
+        for new, old in [
+            (copy.get("a"), entry),
+            *zip(copy.get("b").tensordicts, td.get("b").tensordicts, strict=True),
+        ]:
+            assert new is not old
+            assert type(new) is type(old)
+            assert new.data is old.data
+        assert copy.get("a").extra == "extra"
 
     def test_nontensorstack_tolist_convert_nodes(self):
         stack = NonTensorStack.from_list(["a", "b"])

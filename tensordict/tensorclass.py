@@ -7890,6 +7890,26 @@ class NonTensorDataBase(TensorClass):
     def to_tensordict(self, *, retain_none: bool | None = None):
         return self
 
+    def _new_entry(self) -> Self:
+        """A new entry that holds the same value, for ``to_tensordict()`` of the tensordict that holds this one.
+
+        A write into one of the two entries does not change the other (#4414).
+        The value is not copied. Unlike ``clone(recurse=False)``, this runs no
+        ``__post_init__``, and keeps all the fields that a subclass adds.
+        """
+        if is_compiling():
+            # a new entry would compile again for each new value
+            return self
+        td = self._tensordict
+        fields = dict(self._non_tensordict)
+        if td._is_shared or td._is_memmap:
+            # the value, not the object that holds it in shared memory
+            fields["data"] = self.data
+        result = type(self).__new__(type(self))
+        object.__setattr__(result, "_tensordict", td._clone(recurse=False))
+        object.__setattr__(result, "_non_tensordict", fields)
+        return result
+
     @classmethod
     def __torch_function__(
         cls,
@@ -9187,6 +9207,18 @@ class NonTensorStack(LazyStackedTensorDict):
     # Override: a NonTensorStack is already the dense form of its data.
     def _to_tensordict(self, *, retain_none: bool | None) -> NonTensorStack:
         return self
+
+    def _new_entry(self) -> Self:
+        """See ``NonTensorDataBase._new_entry``."""
+        if is_compiling():
+            return self
+        if not self.tensordicts:
+            return self.clone(recurse=False)
+        return type(self)(
+            *[td._new_entry() for td in self.tensordicts],
+            stack_dim=self.stack_dim,
+            stack_dim_name=self._td_dim_name,
+        )
 
     # Override: a NonTensorStack is its own materialized form.
     def contiguous(

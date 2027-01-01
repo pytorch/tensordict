@@ -1831,7 +1831,7 @@ class _Conversion:
                     value.clone()
                     if not _is_tensor_collection(type(value))
                     else (
-                        value
+                        value._new_entry()
                         if is_non_tensor(value)
                         else (
                             value.clone()
