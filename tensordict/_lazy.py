@@ -2029,6 +2029,9 @@ class LazyStackedTensorDict(TensorDictBase):
     # stack dim. None if these dims have no names.
     _empty_stack_names = None
     _lazy = True
+    # The folder of the last save, for memmap_() without a path (#4405). Not
+    # _memmap_prefix: memmap() without a path would write there too
+    _stack_folder = None
     _set_at_str_takes_index_read = True
     _leaves_built_on_read = True
     _inplace_shape_ops_unsupported = True
@@ -5800,6 +5803,7 @@ class LazyStackedTensorDict(TensorDictBase):
             # The leaves leave the consolidated storage
             self._mark_consolidated_stale()
             results._device = torch.device("cpu")
+        results._stack_folder = prefix
         return results
 
     @classmethod
