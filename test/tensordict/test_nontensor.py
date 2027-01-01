@@ -5732,6 +5732,13 @@ class TestNonTensorData:
             assert copy["sub", "s"] == "x"
 
     @staticmethod
+    def _start(process):
+        with warnings.catch_warnings():
+            # the other threads of the test run: the child needs none of them
+            warnings.filterwarnings("ignore", ".*multi-threaded, use of fork")
+            process.start()
+
+    @staticmethod
     def _write_and_read_in_turns(td, keys, pipe):
         while True:
             key, value = pipe.recv()
@@ -5765,7 +5772,7 @@ class TestNonTensorData:
         process = mp.get_context(start_method).Process(
             target=self._write_and_read_in_turns, args=(td, list(make), end)
         )
-        process.start()
+        self._start(process)
         end.close()
         expected = [td[key] for key in make]
         try:
@@ -5802,7 +5809,7 @@ class TestNonTensorData:
         process = ctx.Process(
             target=self._write_and_read_in_turns, args=(td, keys, end)
         )
-        process.start()
+        self._start(process)
         end.close()
         try:
             for i in range(2, 8):
