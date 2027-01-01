@@ -7910,6 +7910,32 @@ class NonTensorDataBase(TensorClass):
     def to_tensordict(self, *, retain_none: bool | None = None):
         return self
 
+    def _new_entry(self) -> Self:
+        """A new entry that holds the same value, for ``to_tensordict()`` of the tensordict that holds this one.
+
+        A write into one of the two entries does not change the other (#4414).
+        Returns the entry itself if its value is in shared memory. The value
+        is not copied. Unlike ``clone(recurse=False)``, this runs no
+        ``__post_init__``, and keeps all the fields that a subclass adds.
+        """
+        cls = type(self)
+        fields = dict(self._non_tensordict)
+        if (
+            # another process can write the value, or hold its lock for ever
+            isinstance(fields.get("data"), _SHARED_VALUE_TYPES)
+            # a subclass with attributes that are not in __dict__
+            or cls.__basicsize__ != NonTensorData.__basicsize__
+        ):
+            return self
+        result = object.__new__(cls)
+        if cls is not NonTensorData:
+            # the attributes that a subclass sets besides its fields
+            result.__dict__.update(self.__dict__)
+        td = self._tensordict._clone(recurse=False)
+        object.__setattr__(result, "_tensordict", td)
+        object.__setattr__(result, "_non_tensordict", fields)
+        return result
+
     @classmethod
     def __torch_function__(
         cls,
@@ -9208,6 +9234,27 @@ class NonTensorStack(LazyStackedTensorDict):
     def _to_tensordict(self, *, retain_none: bool | None) -> NonTensorStack:
         return self
 
+    def _new_entry(self) -> Self:
+        """See ``NonTensorDataBase._new_entry``."""
+        if type(self) is not NonTensorStack or not self.tensordicts:
+            # a subclass can have a constructor of its own, and without rows
+            # there is no value to write
+            return self
+        rows = [td._new_entry() for td in self.tensordicts]
+        if any(new is old for new, old in zip(rows, self.tensordicts)):
+            return self
+        result = NonTensorStack(
+            *rows,
+            stack_dim=self.stack_dim,
+            stack_dim_name=self._td_dim_name,
+        )
+        if self._is_vmapped:
+            # torch.vmap over the stack dim, which the constructor does not hide
+            result._hook_out, result._hook_in = self._hook_out, self._hook_in
+            result._is_vmapped, result._vmap_mark = True, self._vmap_mark
+            result._batch_size = self._batch_size
+        return result
+
     # Override: a NonTensorStack is its own materialized form.
     def contiguous(
         self, *, canonical: bool = False, inplace: bool = False
@@ -10195,6 +10242,27 @@ def _own_shared_rows(rows, depth: int):
             raise ConnectionError
         return _from_shared_nontensor(rows)
     return rows
+
+
+def _own_values(entry):
+    """The non-tensor ``entry``, or a new one with the values that it keeps in shared memory.
+
+    Reads strings and numbers without their locks, which a killed process never
+    releases.
+    """
+    if isinstance(entry, LazyStackedTensorDict):
+        rows = [_own_values(row) for row in entry.tensordicts]
+        if all(new is old for new, old in zip(rows, entry.tensordicts)):
+            return entry
+        return NonTensorStack(*rows, stack_dim=entry.stack_dim)
+    data = entry._non_tensordict.get("data")
+    if not isinstance(data, _SHARED_VALUE_TYPES):
+        return entry
+    if isinstance(data, _SHARED_SCALAR_TYPES):
+        value = _shared_scalar_value(data)
+    else:
+        value = _from_shared_nontensor(data)
+    return NonTensorData(value, batch_size=entry.batch_size)
 
 
 def _holds_shared_value(nontensor, value) -> bool:

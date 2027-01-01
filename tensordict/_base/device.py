@@ -1004,7 +1004,7 @@ class _DeviceOps:
             return self.to_tensordict().to(*args, non_blocking=non_blocking, **kwargs)
 
         if (
-            self.is_consolidated()
+            (self.is_consolidated() or (inplace and self._storage_has_tensors()))
             and dtype is None
             and device is not None
             and convert_to_format is None
