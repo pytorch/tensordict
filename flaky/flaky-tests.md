@@ -1,22 +1,23 @@
-# Flaky Test Report - 2026-12-31
+# Flaky Test Report - 2027-01-01
 
 ## Summary
 
-- **Confirmed flaky test families**: 1
-- **Affected parameterized cases**: 1
+- **Confirmed flaky test families**: 0
+- **Affected parameterized cases**: 0
 - **Newly confirmed**: 0
-- **Resolved since previous report**: 0
-- **Total tests analyzed**: 86847
+- **Resolved since previous report**: 1
+- **Total tests analyzed**: 88033
 - **CI runs analyzed**: 30
 
 ---
 
-## Flaky Tests
+## No Flaky Tests Detected!
 
-| Test | Environments | Confirmed revisions | Failures | Last failed |
-|------|--------------|---------------------|----------|-------------|
-| `...eric.TestGeneric::test_consolidate_return_early_source_reuse[padding-False-4]` | test-linux.yml / test-results-cpu-3.14t | [`f081ba9`](https://github.com/pytorch/tensordict/actions/runs/52463450673) | 1/31 | 2026-12-29 |
+No test has recent fail/pass evidence on the same commit and CI environment.
 
+## Resolved Since Previous Report
+
+- `test.tensordict.test_generic.TestGeneric::test_consolidate_return_early_source_reuse`
 
 ---
 
@@ -27,4 +28,4 @@
 
 ---
 
-*Generated at 2026-12-31T06:21:01.758080+00:00*
+*Generated at 2027-01-01T06:21:25.211136+00:00*

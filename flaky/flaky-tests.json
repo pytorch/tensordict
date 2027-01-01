@@ -1,51 +1,22 @@
 {
-  "generated_at": "2026-12-31T06:21:01.758080+00:00",
+  "generated_at": "2027-01-01T06:21:25.211136+00:00",
   "repository": "pytorch/tensordict",
   "analysis_period": {
-    "start": "2026-12-29",
-    "end": "2026-12-31",
+    "start": "2026-12-30",
+    "end": "2027-01-01",
     "runs_analyzed": 30
   },
   "summary": {
-    "total_tests": 86847,
-    "flaky_count": 1,
-    "flaky_case_count": 1,
+    "total_tests": 88033,
+    "flaky_count": 0,
+    "flaky_case_count": 0,
     "new_flaky_count": 0,
-    "resolved_count": 0
+    "resolved_count": 1
   },
-  "flaky_tests": [
-    {
-      "nodeid": "test.tensordict.test_generic.TestGeneric::test_consolidate_return_early_source_reuse[padding-False-4]",
-      "family": "test.tensordict.test_generic.TestGeneric::test_consolidate_return_early_source_reuse",
-      "executions": 31,
-      "passed": 30,
-      "failed": 1,
-      "error": 0,
-      "recent_failures": [
-        "2026-12-29T06:20:00Z"
-      ],
-      "environments": [
-        "test-linux.yml / test-results-cpu-3.14t"
-      ],
-      "confirmed_revisions": [
-        {
-          "sha": "f081ba9e78351fed33ad7d31fb7c796fe475fd49",
-          "date": "2026-12-29T06:20:00+00:00",
-          "environment": "test-linux.yml / test-results-cpu-3.14t",
-          "run_ids": [
-            52463450673
-          ]
-        }
-      ],
-      "failures": 1,
-      "failure_rate": 0.0323,
-      "avg_duration_s": 1.95,
-      "first_seen_flaky": "2026-12-29T06:20:00+00:00",
-      "last_failed": "2026-12-29T06:20:00+00:00",
-      "is_new": false
-    }
+  "flaky_tests": [],
+  "resolved_test_families": [
+    "test.tensordict.test_generic.TestGeneric::test_consolidate_return_early_source_reuse"
   ],
-  "resolved_test_families": [],
   "thresholds": {
     "active_failure_days": 14,
     "evidence": "fail_and_pass_on_same_revision_and_environment"
