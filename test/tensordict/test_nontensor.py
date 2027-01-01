@@ -19,6 +19,7 @@ import os
 import pickle
 import re
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -6465,21 +6466,49 @@ class TestNonTensorData:
             assert td["b"] == {"k": 4}
             assert td["c"] == entries["c"]
 
-    def test_shared_list_after_interrupted_slow_write(self):
+    @pytest.mark.skipif(
+        os.name == "nt", reason="a Windows pipe can't be closed in one direction only"
+    )
+    @pytest.mark.parametrize("meanwhile", ["nothing", "default timeout", "handler"])
+    def test_shared_list_after_interrupted_slow_write(self, meanwhile):
         # #4432: the process with the values still carries out a write that was cut
         # short: it must not replace the value of a later write
         class Slow:
             def __reduce__(self):
                 return time.sleep, (1,)
 
-        td = TensorDict(a=NonTensorData([0])).share_memory_()
+        td = TensorDict(a=NonTensorData([0]), b=NonTensorData({"k": 2}))
+        td.share_memory_()
         shared = td.get("a")._non_tensordict["data"]
+        read = []
+
+        def handler(*args):
+            # the second alarm ends a wait that would have no end
+            if read:
+                raise TimeoutError("the write still waits")
+            read.append(td["b"])
+
+        default_timeout = socket.getdefaulttimeout()
         with self._next_request_interrupted(td, KeyboardInterrupt):
             with pytest.raises(KeyboardInterrupt, match="interrupted"):
                 _update_shared_nontensor(shared, [Slow()])
-            _update_shared_nontensor(shared, [1])
+            if meanwhile == "default timeout":
+                socket.setdefaulttimeout(30)
+            elif meanwhile == "handler":
+                old_handler = signal.signal(signal.SIGALRM, handler)
+                signal.setitimer(signal.ITIMER_REAL, 0.3, 20)
+            try:
+                _update_shared_nontensor(shared, [1])
+            finally:
+                if meanwhile == "default timeout":
+                    socket.setdefaulttimeout(default_timeout)
+                elif meanwhile == "handler":
+                    signal.setitimer(signal.ITIMER_REAL, 0)
+                    signal.signal(signal.SIGALRM, old_handler)
             time.sleep(1.5)
             assert td["a"] == [1]
+            assert td["b"] == {"k": 2}
+            assert read == ([{"k": 2}] if meanwhile == "handler" else [])
 
     def test_shared_list_and_dict_read_in_one_request(self, monkeypatch):
         # #4384: one request for each item took 2 ms for 100 items, and another

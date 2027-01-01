@@ -10081,14 +10081,15 @@ def _finish_cut_request(connection) -> None:
     Otherwise, a write that was cut short could replace the value of a later one.
     """
     # a Windows pipe can't be closed in one direction only
-    if os.name != "nt":
+    if os.name != "nt" and not connection.closed:
         try:
-            fd = connection.fileno()
-            with socket.socket(fileno=os.dup(fd)) as sender:
+            with socket.socket(fileno=os.dup(connection.fileno())) as sender:
+                # not the timeout of socket.setdefaulttimeout()
+                sender.settimeout(None)
                 sender.shutdown(socket.SHUT_WR)
-            # the answer, and then the end, as no other request can come
-            while os.read(fd, 1 << 16):
-                pass
+                # the answer, and then the end, as no other request can come
+                while sender.recv(1 << 16):
+                    pass
         except OSError as err:
             if err.errno is None:
                 # not one of the connection: a signal handler raised it
@@ -10112,7 +10113,7 @@ class _WholeRequests:
     def __enter__(self):
         if "cut" in self.local:
             _finish_cut_request(self.local["cut"])
-            del self.local["cut"]
+            self.local.pop("cut", None)
 
     def __exit__(self, exc_type, exc_value, traceback):
         if exc_type is not None and "connection" in self.local:
