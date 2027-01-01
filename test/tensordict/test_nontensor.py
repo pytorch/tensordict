@@ -4594,6 +4594,25 @@ class TestNonTensorData:
         td.memmap(tmp_path)
         assert TensorDict.load_memmap(tmp_path).get("s").tolist() == ["a"] * 100
 
+    @pytest.mark.parametrize("error", [TimeoutError, RuntimeError])
+    def test_shared_value_read_interrupted(self, tmp_path, monkeypatch, error):
+        # #4422: an exception that a signal handler raises while the process with
+        # the values answers ends the save, and is not taken for an unreadable value
+        def read(nontensor):
+            raise error("from a signal handler")
+
+        td = TensorDict(s=NonTensorStack({"a": 1}, {"a": 2}), batch_size=[2])
+        td.share_memory_()
+        one = TensorDict(s=NonTensorData({"a": 1})).share_memory_()
+        state_dict = one.state_dict()
+        td.unlock_()
+        tc = sys.modules["tensordict.tensorclass"]
+        monkeypatch.setattr(tc, "_from_shared_nontensor", read)
+        with pytest.raises(error, match="from a signal handler"):
+            td.memmap(tmp_path)
+        with pytest.raises(error, match="from a signal handler"):
+            torch.save(state_dict, io.BytesIO())
+
     def test_memmap_stack_shared_unlocked_beside_proxies(self, tmp_path, monkeypatch):
         # #4422: the save leaves alone the dicts that the user shares, and those
         # whose process has ended or dropped them. It still raises for a string

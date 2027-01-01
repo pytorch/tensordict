@@ -10183,7 +10183,20 @@ def _read_shared_value(nontensor, default):
             nontensor.get_lock().release()
         is_str = isinstance(nontensor, multiprocessing.sharedctypes.SynchronizedString)
         return value.decode("utf-8") if is_str else value
-    except Exception:
+    except (
+        # the bytes are not a string
+        UnicodeDecodeError,
+        # the process that holds the value has ended or dropped it
+        multiprocessing.managers.RemoteError,
+        multiprocessing.AuthenticationError,
+        ConnectionError,
+        EOFError,
+        FileNotFoundError,
+        # this process lacks the class of the value
+        AttributeError,
+        ImportError,
+    ):
+        # not any exception: one that a signal handler raises ends the call
         return default
 
 
