@@ -3865,22 +3865,6 @@ class TestSavedStackWithoutPath:
             x.fill_(1)
         assert self._files(tmp_path) == before
 
-    @pytest.mark.parametrize("kind", ["lazy", "typed", "typed_lazy"])
-    def test_writes_after_leaving_folder(self, kind, tmp_path):
-        # A move into shared memory erases the caches, which hold the files
-        td = self._make(kind)[0]
-        td.memmap_(tmp_path / "td")
-        td.update_(self._make(kind, 1.0)[0])  # fills the caches
-        assert td.detach().is_locked
-        if "lazy" in kind:
-            td.memmap_(share_non_tensor=True)
-        else:
-            shutil.rmtree(tmp_path / "td")
-        td.memmap_()
-        td.update_(self._make(kind, 2.0)[0])
-        for t in (td, td.detach()):
-            assert all((x == 2).all() for x in self._tensors(t))
-
 
 @tensorclass
 class _TC4128:

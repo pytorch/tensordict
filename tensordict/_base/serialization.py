@@ -2533,6 +2533,10 @@ class _Serialization:
                 if return_early and num_threads > 1:
                     return TensorDictFuture([], self)  # ty: ignore[invalid-return-type]
                 return self
+            if prefix is None:
+                # The leaves can leave their folder, and the caches still
+                # hold its files: keep the writes that reach them (#4399)
+                nodes = []
         if num_threads > 1:
             executor = _get_shared_executor(num_threads)
             futures = []
