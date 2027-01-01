@@ -10184,7 +10184,7 @@ def _own_shared_rows(rows, depth: int):
     if depth:
         return [_own_shared_rows(row, depth - 1) for row in rows]
     if isinstance(rows, _SHARED_SCALAR_TYPES):
-        return _shared_scalar_value(rows)
+        return _read_shared_value(rows, rows)
     if isinstance(rows, _SHARED_VALUE_TYPES):
         if rows._token.address != getattr(_MP_MANAGER, "address", None):
             raise ConnectionError
