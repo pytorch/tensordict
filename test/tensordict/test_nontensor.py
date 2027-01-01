@@ -28,7 +28,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from copy import copy as shallow_copy, deepcopy
 from dataclasses import dataclass
-from multiprocessing.managers import BaseProxy, SyncManager
+from multiprocessing.managers import BaseProxy, RemoteError, SyncManager
 from multiprocessing.reduction import ForkingPickler
 from multiprocessing.sharedctypes import SynchronizedBase
 from types import SimpleNamespace
@@ -4596,7 +4596,8 @@ class TestNonTensorData:
 
     def test_memmap_stack_shared_unlocked_beside_proxies(self, tmp_path, monkeypatch):
         # #4422: the save leaves alone the dicts that the user shares, and those
-        # whose process has ended. It still raises for a string next to such a dict
+        # whose process has ended or dropped them. It still raises for a string
+        # next to such a dict
         def make(*rows):
             string = NonTensorData("a").share_memory_()
             string.unlock_()
@@ -4627,6 +4628,13 @@ class TestNonTensorData:
             monkeypatch.setattr(tc, "_MP_MANAGER", manager)
             ended = NonTensorData({"k": 1}).share_memory_()
             ended.unlock_()
+            dropped = NonTensorData({"k": 1}).share_memory_()
+            dropped.unlock_()
+            # what a worker holds once the process that shared the dict drops it
+            dropped.data._close()
+            with pytest.raises(RemoteError):
+                dropped.data.copy()
+            check(make(dropped.data, dropped.data), tmp_path / "dropped")
         check(make(ended.data, ended.data), tmp_path / "ended")
 
     @pytest.mark.skipif(os.name == "nt", reason="needs links and POSIX permissions")
