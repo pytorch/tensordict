@@ -10099,11 +10099,15 @@ def _pickles_shared_value(nontensor) -> bool:
     """Whether ``nontensor``, one of ``_SHARED_SCALAR_TYPES``, can be pickled now.
 
     multiprocessing pickles its locks only into a process that it is starting,
-    and not a lock of the fork context, as Python 3.11 and later check.
+    and not a lock of the fork context, as Python 3.11.6 and later check.
     """
-    return multiprocessing.context.get_spawning_popen() is not None and not getattr(
-        nontensor.get_lock(), "_is_fork_ctx", False
-    )
+    if multiprocessing.context.get_spawning_popen() is None:
+        return False
+    lock = nontensor.get_lock()
+    # #4415: older versions lack the attribute, and the started process crashes.
+    # Only a lock of the fork context has no name, but on Windows none has one
+    nameless = getattr(getattr(lock, "_semlock", None), "name", "") is None
+    return not getattr(lock, "_is_fork_ctx", nameless and sys.platform != "win32")
 
 
 def _shared_scalar_value(nontensor):

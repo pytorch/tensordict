@@ -6305,6 +6305,46 @@ class TestNonTensorData:
                 td.share_memory_()
             assert td["i"] == 0
 
+    @pytest.mark.slow
+    @pytest.mark.skipif(sys.platform == "win32", reason="Windows has no fork context")
+    @pytest.mark.parametrize("method", ["spawn", "forkserver"])
+    def test_shared_value_of_fork_context_in_spawned_process(self, method, tmp_path):
+        # #4415: if the default start method is fork, a spawned process got a lock
+        # that it cannot use, and crashed on Python 3.10 when it read a value. The
+        # tests run with the default spawn, so a program of its own sets fork
+        program = tmp_path / "program.py"
+        program.write_text(
+            f"""
+import torch
+from tensordict import NonTensorData, TensorDict
+from torch import multiprocessing as mp
+
+
+def child(td):
+    assert td["s"] == td["nested", "s"] == "a"
+    assert [td[key] for key in "ifb"] == [1, 0.5, True]
+    td["x"].fill_(1)
+
+
+if __name__ == "__main__":
+    mp.set_start_method("fork")
+    td = TensorDict(x=torch.zeros(2), s="a", nested=TensorDict(s="a"))
+    for key, value in dict(i=1, f=0.5, b=True).items():
+        td[key] = NonTensorData(value)
+    td.share_memory_()
+    process = mp.get_context({method!r}).Process(target=child, args=(td,))
+    process.start()
+    process.join()
+    assert process.exitcode == 0, process.exitcode
+    assert (td["x"] == 1).all()
+"""
+        )
+        subprocess.run(
+            [sys.executable, program],
+            env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+            check=True,
+        )
+
     def _update_stack(self, td):
         # print the child's Python stack if it dies on a signal (#2669)
         faulthandler.enable()
