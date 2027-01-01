@@ -6288,6 +6288,48 @@ class TestNonTensorData:
         with pytest.raises((NotImplementedError, RuntimeError)):
             dst.load_state_dict(make(1.0, (3, 4), src_rows).state_dict())
 
+    @pytest.mark.parametrize("call", ["read", "update_", "share_memory_", "memmap"])
+    @pytest.mark.parametrize("value", [{"k": 1}, [1]], ids=["dict", "list"])
+    @pytest.mark.parametrize("error", [KeyboardInterrupt, TimeoutError])
+    def test_shared_dict_after_interrupted_request(self, tmp_path, call, value, error):
+        # An exception, such as one of Ctrl-C, that came while a shared dict or list
+        # was read or written left the answer unread. Each later read in the thread
+        # then returned the value of the one before it
+        class Interrupted:
+            def __init__(self, connection):
+                self.connection, self.cut = connection, False
+                self.send, self.close = connection.send, connection.close
+
+            def recv(self):
+                if not self.cut:
+                    self.cut = True
+                    raise error("interrupted")
+                return self.connection.recv()
+
+        entries = {"a": value, "b": {"k": 2}, "c": [3]}
+        td = TensorDict({k: NonTensorData(v) for k, v in entries.items()})
+        td.share_memory_()
+        assert td["a"] == value  # opens the connection of this thread
+        local = td.get("a")._non_tensordict["data"]._tls
+        local.connection = Interrupted(local.connection)
+        new = NonTensorData(type(value)())
+        with pytest.raises(error, match="interrupted"):
+            if call == "read":
+                td["a"]
+            elif call == "update_":
+                td.update_({"a": new})
+            elif call == "share_memory_":
+                TensorDict(a=NonTensorData(value)).share_memory_()
+            else:
+                td.memmap(tmp_path)
+        assert td["b"] == entries["b"]
+        assert td["c"] == entries["c"]
+        if call != "update_":
+            assert td["a"] == value
+        td.update_({"b": NonTensorData({"k": 4})})
+        assert td["b"] == {"k": 4}
+        assert td["c"] == entries["c"]
+
     def test_shared_list_and_dict_read_in_one_request(self, monkeypatch):
         # #4384: one request for each item took 2 ms for 100 items, and another
         # process could write in between

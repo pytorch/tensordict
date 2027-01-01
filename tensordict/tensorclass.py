@@ -10067,6 +10067,23 @@ def _filled_list(value, shape) -> list:
     return [_filled_list(value, shape[1:]) for _ in range(shape[0])]
 
 
+@contextlib.contextmanager
+def _whole_requests(proxy):
+    """Closes the connection to the process of ``proxy`` if an exception, such as a KeyboardInterrupt, cuts a request short.
+
+    multiprocessing keeps one connection per thread, for all shared dicts and
+    lists. The answer to the request would still arrive there, and the next
+    request would take it for its own. Without a connection, it opens a new one.
+    """
+    try:
+        yield
+    except BaseException:
+        connection = proxy._tls.__dict__.pop("connection", None)
+        if connection is not None:
+            connection.close()
+        raise
+
+
 def _share_memory_nontensor(data, manager: multiprocessing.managers.SyncManager | None):
     # a dict and a list need the manager: with None, that of this process
     # bool is a subclass of int: check it first so that it stays a bool.
@@ -10079,7 +10096,8 @@ def _share_memory_nontensor(data, manager: multiprocessing.managers.SyncManager 
         return mp.Value(ctypes.c_double, data)
     if isinstance(data, dict):
         result = (manager or _mp_manager()).dict()
-        result.update(data)
+        with _whole_requests(result):
+            result.update(data)
         return result
     if isinstance(data, str):
         data = data.encode("utf-8")
@@ -10088,7 +10106,8 @@ def _share_memory_nontensor(data, manager: multiprocessing.managers.SyncManager 
         return result
     if isinstance(data, list):
         result = (manager or _mp_manager()).list()
-        result.extend(data)
+        with _whole_requests(result):
+            result.extend(data)
         return result
     # bytes also end up here: a c_char array would be read back as a str.
     # In all other cases, we just return the tensor. It's ok because the content
@@ -10156,9 +10175,11 @@ def _from_shared_nontensor(nontensor):
     # one request to the manager: list() and dict() make one for each item, and
     # another process can write in between
     if isinstance(nontensor, multiprocessing.managers.ListProxy):
-        return nontensor[:]
+        with _whole_requests(nontensor):
+            return nontensor[:]
     if isinstance(nontensor, multiprocessing.managers.DictProxy):
-        return nontensor.copy()
+        with _whole_requests(nontensor):
+            return nontensor.copy()
     return nontensor
 
 
@@ -10303,21 +10324,24 @@ def _update_shared_nontensor(nontensor, val, *, clear=True):
     """
     if isinstance(nontensor, multiprocessing.managers.ListProxy):
         # read val first: it can be nontensor itself
-        nontensor[:] = list(_from_shared_nontensor(val))
+        val = list(_from_shared_nontensor(val))
+        with _whole_requests(nontensor):
+            nontensor[:] = val
     elif isinstance(nontensor, multiprocessing.managers.DictProxy):
         val = dict(_from_shared_nontensor(val))
-        if val and not clear:
+        with _whole_requests(nontensor):
+            if val and not clear:
+                nontensor.update(val)
+                if len(nontensor) == len(val):
+                    return
+                for key in nontensor.keys():
+                    if key not in val:
+                        nontensor.pop(key, None)
+                if len(nontensor) == len(val):
+                    return
+                # a key does not equal its copy in the manager, such as NaN
+            nontensor.clear()
             nontensor.update(val)
-            if len(nontensor) == len(val):
-                return
-            for key in nontensor.keys():
-                if key not in val:
-                    nontensor.pop(key, None)
-            if len(nontensor) == len(val):
-                return
-            # a key does not equal its copy in the manager, such as NaN
-        nontensor.clear()
-        nontensor.update(val)
     elif isinstance(nontensor, multiprocessing.sharedctypes.Synchronized):
         obj = nontensor.get_obj()
         if isinstance(obj, ctypes.c_bool):
