@@ -403,7 +403,6 @@ def _rebase_memmap_paths(data, old: Path, new: Path) -> None:
     """Points the files and directories of ``data`` under ``old`` to the same paths under ``new``."""
     from tensordict._lazy import LazyStackedTensorDict
     from tensordict._td import TensorDict
-    from tensordict.base import _unwrap
     from tensordict.tensorclass import NonTensorDataBase, NonTensorStack
 
     def rebase(path):
@@ -581,7 +580,6 @@ def _members(td) -> list:
     member read no data from a file.
     """
     from tensordict._lazy import LazyStackedTensorDict
-    from tensordict.base import _unwrap
 
     td = _unwrap(td)
     if isinstance(td, LazyStackedTensorDict):
@@ -889,6 +887,11 @@ def _is_in_its_folder(td, nodes: list, robust: bool, share: bool) -> bool:
     for node in nodes:
         if share and _is_non_tensor(type(node)) or not getattr(node, "_is_memmap", 1):
             return False
+        entries = getattr(node, "_tensordict", None)
+        if isinstance(entries, dict) and any(
+            isinstance(x, torch.Tensor) and x.requires_grad for x in entries.values()
+        ):
+            return False  # a save gives tensors without requires_grad
     tensors = []  # those that are not at their place, and the counts of each Packed
     path = os.path.join(folder.absolute(), "")
     _find_written_tensors(td, path, tensors, robust, True, False)
@@ -2528,12 +2531,8 @@ class _Serialization:
             ):
                 # #4405: nothing to write, and the folder keeps its writes
                 if return_early and num_threads > 1:
-                    return TensorDictFuture([], self)
+                    return TensorDictFuture([], self)  # ty: ignore[invalid-return-type]
                 return self
-            if prefix is None:
-                # The leaves can leave their folder (#4405), and the caches
-                # still hold its files: keep the writes that reach them
-                nodes = []
         if num_threads > 1:
             executor = _get_shared_executor(num_threads)
             futures = []

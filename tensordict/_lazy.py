@@ -2031,7 +2031,7 @@ class LazyStackedTensorDict(TensorDictBase):
     _lazy = True
     # The folder of the last save, for memmap_() without a path (#4405). Not
     # _memmap_prefix: memmap() without a path would write there too
-    _stack_folder: Path | None = None
+    _stack_folder = None
     _set_at_str_takes_index_read = True
     _leaves_built_on_read = True
     _inplace_shape_ops_unsupported = True

@@ -3824,6 +3824,7 @@ class TestSavedStackWithoutPath:
             "other_names",
             "share",
             "memmap",
+            "requires_grad",
         ],
     )
     def test_leaves_folder(self, case, tmp_path):
@@ -3855,12 +3856,30 @@ class TestSavedStackWithoutPath:
             kwargs = {"robust_key": False}
         elif case == "share":
             kwargs = {"share_non_tensor": True}
+        elif case == "requires_grad":
+            td.requires_grad_()
         before = self._files(tmp_path)
         out = td.memmap(**kwargs) if case == "memmap" else td.memmap_(**kwargs)
         assert out.is_memmap() and out.is_locked and out[-1]["n"].is_locked
         for x in self._tensors(out):
             x.fill_(1)
         assert self._files(tmp_path) == before
+
+    @pytest.mark.parametrize("kind", ["lazy", "typed", "typed_lazy"])
+    def test_writes_after_leaving_folder(self, kind, tmp_path):
+        # A move into shared memory erases the caches, which hold the files
+        td = self._make(kind)[0]
+        td.memmap_(tmp_path / "td")
+        td.update_(self._make(kind, 1.0)[0])  # fills the caches
+        assert td.detach().is_locked
+        if "lazy" in kind:
+            td.memmap_(share_non_tensor=True)
+        else:
+            shutil.rmtree(tmp_path / "td")
+        td.memmap_()
+        td.update_(self._make(kind, 2.0)[0])
+        for t in (td, td.detach()):
+            assert all((x == 2).all() for x in self._tensors(t))
 
 
 @tensorclass
