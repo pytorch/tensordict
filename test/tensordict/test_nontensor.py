@@ -3969,6 +3969,20 @@ class TestNonTensorData:
         assert s.tolist() == ["a", "b"]
         assert TensorDict.load_memmap(tmp_path / "s").tolist() == ["a", "b"]
 
+    def test_memmap_stack_update__read_only_parent(self, tmp_path):
+        # #4398: the write emptied a folder that its parent can't remove, then raised
+        path = tmp_path / "parent" / "s"
+        s = NonTensorStack("a", "b").memmap_(path)
+        (path / "stale.txt").write_bytes(b"not part of the entry")
+        path.parent.chmod(0o500)
+        try:
+            s.update_(NonTensorStack("c", "d"))
+        finally:
+            path.parent.chmod(0o700)
+        assert s.tolist() == ["c", "d"]
+        assert [file.name for file in path.iterdir()] == ["meta.json"]
+        assert TensorDict.load_memmap(path).tolist() == ["c", "d"]
+
     def test_update__stack_row_count_unchanged_cases(self):
         # #3531: the cases next to the row-count check keep their behaviour
         s = NonTensorStack("a", "b")

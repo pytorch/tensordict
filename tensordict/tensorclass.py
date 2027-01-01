@@ -9320,8 +9320,10 @@ class NonTensorStack(LazyStackedTensorDict):
                     pickled = pickle.dumps(data)
                 json_str = json.dumps(jsondict, separators=(",", ":")).encode("utf-8")
                 if replace:
-                    shutil.rmtree(prefix)
-                    os.makedirs(prefix)
+                    # Not strict: a read-only parent keeps the folder, and other
+                    # processes can write to it at the same time.
+                    shutil.rmtree(prefix, ignore_errors=True)
+                    os.makedirs(prefix, exist_ok=True)
                 if pickled is not None:
                     with open(prefix / "pickle.pkl", "wb") as f:
                         f.write(pickled)
@@ -9550,8 +9552,8 @@ class NonTensorStack(LazyStackedTensorDict):
                 )
             # this is the only way break_on_memmap is False
             break_on_memmap = False
-            # _memmap_ replaces the folder once the new rows are serialized. A
-            # folder that can't be deleted raises here, before any row changes.
+            # _memmap_ replaces the folder once the new rows are serialized. A link
+            # or a read-only folder raises here, before any row changes.
             path = self._path_to_memmap
             if path.exists() and (path.is_symlink() or not os.access(path, os.W_OK)):
                 shutil.rmtree(path)
