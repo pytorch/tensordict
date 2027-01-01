@@ -1078,6 +1078,16 @@ class TestLock:
             assert (get(TensorDict.load_memmap(tmp_path)) == i).all()
             td.memmap_(num_threads=num_threads)
 
+    def test_lock_cache_memmap_of_partly_saved_stack(self):
+        # #4399: is_memmap() raises for such a stack, but memmap_() does not
+        td = lazy_stack([TensorDict(x=torch.zeros(2)) for _ in range(2)])
+        td[0].memmap_()
+        td.lock_()
+        td + 1
+        assert td.memmap_() is td
+        td.update_(TensorDict(x=torch.ones(2, 2), batch_size=[2]))
+        assert (td["x"] == 1).all() and (td + 0 == 1).all()
+
     def test_lock_cache_memmap_of_viewed(self, tmp_path):
         # #4399: a view caches the tensors of its source, also where the source
         # has cached nothing
