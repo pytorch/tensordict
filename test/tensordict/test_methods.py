@@ -3060,6 +3060,45 @@ class TestTensorDicts(TestTensorDictsBase):
                 equal_nan=True,
             )
 
+    def test_reduction_empty_dim_prod_keepdim(self, td_name, device, tmpdir):
+        if td_name == "td_with_unbatched":
+            pytest.skip("UnbatchedTensor incompatible with reduction ops")
+        td = getattr(self, td_name)(device)
+        td = _to_float(td, td_name, tmpdir)
+        with torch.no_grad():
+            td.apply_(lambda x: x.mul_(0.01).add_(1))
+        leaves = dict(td.items(True, True))
+        tdr = td.prod(dim=(), keepdim=True)
+        assert tdr.batch_size == torch.Size([1] * td.ndim)
+        for key, val in leaves.items():
+            torch.testing.assert_close(
+                tdr[key],
+                torch.prod(val).reshape([1] * val.ndim),
+                equal_nan=True,
+                rtol=1e-4,
+                atol=1e-5,
+            )
+        torch.testing.assert_close(
+            td.prod(dim=(), keepdim=True, reduce=True),
+            td.prod(keepdim=True, reduce=True),
+            equal_nan=True,
+            rtol=1e-4,
+            atol=1e-5,
+        )
+
+    @pytest.mark.parametrize("red", ["max", "min", "cummax", "cummin", "quantile"])
+    def test_reduction_empty_dim_int_dim(self, td_name, device, red, tmpdir):
+        # torch.max/min/cummax/cummin/quantile take an int dim, so dim=()
+        # is rejected like any other tuple, rather than crashing on dim[0].
+        td = getattr(self, td_name)(device)
+        td = _to_float(td, td_name, tmpdir)
+        kwargs = {"q": 0.5} if red == "quantile" else {}
+        for dim in ((), (0,)):
+            with pytest.raises(TypeError, match="takes an int dim"):
+                getattr(td, red)(dim=dim, **kwargs)
+            with pytest.raises(TypeError, match="takes an int dim"):
+                getattr(td, red)(dim=dim, reduce=True, **kwargs)
+
     @pytest.mark.parametrize(
         "red", ("mean", "nanmean", "sum", "nansum", "prod", "std", "var", "quantile")
     )
