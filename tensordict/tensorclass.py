@@ -9554,7 +9554,7 @@ class NonTensorStack(LazyStackedTensorDict):
             # or a read-only folder raises here, before any row changes.
             path = self._path_to_memmap
             if path.exists() and (
-                path.is_symlink() or not os.access(path, os.W_OK | os.X_OK)
+                path.is_symlink() or not os.access(path, os.R_OK | os.W_OK | os.X_OK)
             ):
                 shutil.rmtree(path)
             memmap = True
@@ -10143,9 +10143,9 @@ def _holds_shared_value(nontensor, value) -> bool:
 def _replace_stack_files(folder: Path, pickled: bytes | None, json_str: bytes) -> None:
     """Makes the files of a NonTensorStack the only content of ``folder``.
 
-    Each file is written under a name of its own and moved into place, so the
-    folder loads at every moment, and also once several processes that wrote to
-    it at the same time are done (#4398). ``meta.json`` must not name a missing
+    Each file is written under a name of its own and moved into place, so with
+    one writer the folder loads at every moment, and with several once all of
+    them are done (#4398). ``meta.json`` must not name a missing
     ``pickle.pkl``: a write that deletes it writes ``meta.json`` again, and one
     that misses it writes both again.
     """

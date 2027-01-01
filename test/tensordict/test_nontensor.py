@@ -3950,7 +3950,7 @@ class TestNonTensorData:
         assert TensorDict.load_memmap(tmp_path).get("s").tolist() == ["g", "h", "i"]
 
     @pytest.mark.skipif(os.name == "nt", reason="needs links and POSIX permissions")
-    @pytest.mark.parametrize("folder", ["symlink", "read_only"])
+    @pytest.mark.parametrize("folder", ["symlink", 0o500, 0o300, 0o600])
     def test_memmap_stack_update__folder_not_deletable(self, tmp_path, folder):
         # #4398: a folder that can't be replaced raises before the rows change
         s = NonTensorStack("a", "b").memmap_(tmp_path / "s")
@@ -3958,10 +3958,11 @@ class TestNonTensorData:
             (tmp_path / "s").rename(tmp_path / "target")
             (tmp_path / "s").symlink_to(tmp_path / "target")
         else:
-            (tmp_path / "s").chmod(0o500)
+            (tmp_path / "s").chmod(folder)
         try:
-            if os.access(tmp_path / "s", os.W_OK) and folder == "read_only":
-                pytest.skip("root can write to a read-only folder")
+            access = os.access(tmp_path / "s", os.R_OK | os.W_OK | os.X_OK)
+            if access and folder != "symlink":
+                pytest.skip("root can write to any folder")
             with pytest.raises(OSError):
                 s.update_(NonTensorStack("c", "d"))
         finally:
