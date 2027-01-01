@@ -3219,6 +3219,13 @@ class _Serialization:
             prefix does not write back to ``prefix``.
 
         .. note::
+            Only tensors are mapped: an in-place write of a string or another
+            non-tensor entry stays in memory, whatever the ``mode``. To write
+            these entries to the files of a directory too, load with the
+            default ``mode``, and call ``memmap_(prefix)`` on the result. For
+            an archive, save it again.
+
+        .. note::
             An archive opened with ``mode="r+"`` must have uncompressed,
             aligned payloads (as written by tensordict without
             ``compression``) and no nested tensor. In-place writes do not
