@@ -213,7 +213,8 @@ def _reduce_td(data: TensorDict, shared: bool = False):
         # consolidate again so that the pickle stays self-contained. Not for the
         # arguments of a process that starts now: it would outlive the new
         # storage, and it can share the memory of the entries (#4375). A
-        # torch.save in the __getstate__ of an argument is not shared.
+        # torch.save in the __getstate__ of an argument is not shared. With the
+        # file_system strategy, a full mark sends a copy of the tensors.
         consolidated = (
             None
             if shared

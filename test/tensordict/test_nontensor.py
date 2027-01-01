@@ -2928,7 +2928,7 @@ class TestNonTensorData:
         return td.consolidate()
 
     @staticmethod
-    def _write_nested_rows(td, write, value):
+    def _write_nested_rows(td, write, value, last="old"):
         if write == "set_at_":
             td.set_at_(("n", "s"), value, 0)
         elif write == "setitem":
@@ -2938,7 +2938,7 @@ class TestNonTensorData:
             source = td.to_tensordict()
             source["n", "s"] = NonTensorStack(value, "old")
             td.load_state_dict(source.state_dict())
-        assert td["n"].get("s").tolist() == [value, "old"]
+        assert td["n"].get("s").tolist() == [value, last]
 
     @pytest.mark.parametrize(
         "write, value",
@@ -2951,7 +2951,8 @@ class TestNonTensorData:
         ],
     )
     def test_consolidated_nested_rows_inplace(self, write, value, tmp_path):
-        # #4411: consolidate(inplace=True) raised after a write per row
+        # #4411: consolidate(inplace=True) and to(device, inplace=True) raised
+        # after a write per row
         td = self._consolidated_nested()
         pointer = td["a"].data_ptr()
         self._write_nested_rows(td, write, value)
@@ -2962,10 +2963,26 @@ class TestNonTensorData:
         assert pickle.loads(pickle.dumps(td))["n", "s"].tolist() == [value, "old"]
         with pytest.raises(RuntimeError, match="Cannot modify locked"):
             td.consolidate(tmp_path / "td.bin", inplace=True)
+        assert td.to("cpu", inplace=True) is td
+        assert (td["a"] == 0).all()
+        copy = pickle.loads(pickle.dumps(td))
+        assert copy["n", "s"].tolist() == [value, "old"]
         # memmap_ moves the tensors, so the whole record is stale
         td.memmap_()
         with pytest.raises(RuntimeError, match="Cannot modify locked"):
             td.consolidate(inplace=True)
+
+    def test_consolidated_nested_rows_after_set_(self):
+        # a write per row does not undo the mark of set_
+        td = self._consolidated_nested()
+        td.set_(("n", "s"), "new")
+        self._write_nested_rows(td, "set_at_", "newer", last="new")
+        for call in (
+            lambda: td.consolidate(inplace=True),
+            lambda: td.to("cpu", inplace=True),
+        ):
+            with pytest.raises(RuntimeError, match="Cannot modify locked"):
+                call()
 
     @staticmethod
     def _add_one(td, queue):

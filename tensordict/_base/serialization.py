@@ -1620,10 +1620,8 @@ class _Serialization:
             )
         if (
             self.is_consolidated()
-            # the storage still holds the tensors, and no metadata is written
-            or inplace
-            and filename is None
-            and getattr(self, "_consolidated", {}).get("stale") == "non_tensor"
+            # the recorded strings are old: only if no metadata is written
+            or (inplace and filename is None and self._storage_has_tensors())
         ) and not (
             # A storage that is not pinned is copied into a pinned one, as for
             # a tensordict that is not consolidated. Without an accelerator
@@ -2271,6 +2269,10 @@ class _Serialization:
         return hasattr(self, "_consolidated") and not self._consolidated.get(
             "stale", False
         )
+
+    def _storage_has_tensors(self) -> bool:
+        """Whether only non-tensor entries were written since ``consolidate()``, one value per row."""
+        return getattr(self, "_consolidated", {}).get("stale") == "non_tensor"
 
     def _mark_consolidated_stale(self, *, non_tensor: bool = False):
         """Marks the consolidated state of self and of its lock parents as stale.
@@ -3713,6 +3715,9 @@ class _Serialization:
             # A lazy stack returns a new stack of its rebound tensordicts
             result = self
         result._consolidated = {"storage": storage_cast}
+        if "stale" in consolidated:
+            # the strings in the metadata are old
+            result._consolidated["stale"] = consolidated["stale"]
         if "metadata" in consolidated:
             # faster than deepcopy
             def copy_dict(d):
