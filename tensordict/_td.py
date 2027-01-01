@@ -2335,7 +2335,6 @@ class TensorDict(TensorDictBase):
             joined = torch.stack(list_item, dim)  # a tensordict
             joined = joined.select(*self.keys(), strict=False)  # ty: ignore[unknown-argument]
             return self.update_(joined)
-        recorded = None
         for key in self.keys():
             vals = [item._get_str(key, None) for item in list_item]
             if all(v is None for v in vals):
@@ -2370,26 +2369,7 @@ class TensorDict(TensorDictBase):
                     )
                 )
                 if replace_locked and not is_compiling() and is_non_tensor(dest):
-                    if recorded is None:
-                        # a lock parent can hold the consolidated record (#4410)
-                        recorded = any(
-                            parent is not None and parent.is_consolidated()
-                            for parent in (ref() for ref in self._lock_parents_weakrefs)
-                        )
-                    if recorded:
-                        from tensordict.persistent import _exactly_equal
-                        from tensordict.tensorclass import _check_equal
-
-                        try:
-                            old, new = dest.data, new_dest.data
-                        except (AttributeError, IndexError):
-                            # a stack whose rows differ has no data
-                            old, new = dest.tolist(), new_dest.tolist()
-                        if type(old) is not type(new) or not (
-                            _check_equal(old, new) or _exactly_equal(old, new)
-                        ):
-                            self._mark_consolidated_stale()
-                            recorded = False
+                    self._mark_consolidated_stale_if_changed(dest, new_dest)
                 self._set_str(
                     key,
                     new_dest,

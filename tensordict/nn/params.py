@@ -55,7 +55,7 @@ from tensordict.base import (
     TensorDictBase,
 )
 from tensordict.memmap import MemoryMappedTensor
-from tensordict.persistent import _same_leaf_value, PersistentTensorDict
+from tensordict.persistent import PersistentTensorDict
 from tensordict.store import TensorDictStore
 from tensordict.tensorclass import (
     _from_shared_nontensor,
@@ -433,11 +433,8 @@ def _set_replaced_non_tensor(param_td, data):
         if isinstance(parent, TensorDictParams):
             # Its _set_str ignores ignore_lock: write into the tensordict it wraps.
             parent = parent._param_td
-        if not is_compiling() and not _same_leaf_value(
-            {"old": old, "new": value}, ("old",), ("new",)
-        ):
-            # a lock parent can hold the consolidated record (#4410)
-            _unwrap_tensorclass(parent)._mark_consolidated_stale()
+        if not is_compiling():
+            _unwrap_tensorclass(parent)._mark_consolidated_stale_if_changed(old, value)
         parent._set_str(
             key[-1],
             value,

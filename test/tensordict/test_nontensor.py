@@ -2980,6 +2980,33 @@ class TestNonTensorData:
             loaded = pickle.loads(pickle.dumps(td))
             assert self._strings(loaded, ("n", "s")) == [value] * 2
 
+    @pytest.mark.parametrize(
+        "value, keeps",
+        [
+            (lambda: float("nan"), True),
+            (lambda: {"v": np.array([1.0, np.nan])}, True),
+            (lambda: {"v": torch.eye(2).to_sparse()}, False),
+            (lambda: [torch.zeros(2, device="meta")], False),
+        ],
+        ids=["nan", "arrays", "sparse", "meta"],
+    )
+    def test_consolidated_stack_out_values(self, value, keeps):
+        # #4410: equal NaN and arrays keep the consolidated record. A tensor that
+        # torch.equal can't compare drops it, and doesn't stop the write halfway
+        def make(x, a, b):
+            s = NonTensorStack(NonTensorData(a), NonTensorData(b))
+            n = TensorDict(s=s, x=torch.full((2,), x), batch_size=[2])
+            return TensorDict(n=n, batch_size=[2])
+
+        td = make(0.0, value(), value()).consolidate()
+        torch.stack(list(make(1.0, value(), value()).unbind(0)), 0, out=td)
+        assert (td["n", "x"] == 1).all()
+        assert td.is_consolidated() is keeps
+        td = make(0.0, value(), value()).consolidate()
+        torch.stack(list(make(2.0, "a", "b").unbind(0)), 0, out=td)
+        assert (td["n", "x"] == 2).all()
+        assert pickle.loads(pickle.dumps(td))["n", "s"].tolist() == ["a", "b"]
+
     @pytest.mark.slow
     def test_consolidated_stack_out_spawn(self):
         # #4410: a process that got td as an argument read the old strings
