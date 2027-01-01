@@ -10227,9 +10227,10 @@ def _shared_scalar_value(nontensor):
 def _own_shared_rows(rows, depth: int):
     """``rows``, lists nested ``depth`` deep, with the values of the objects that ``share_memory_()`` made.
 
-    Returns ``rows`` itself if it holds none. Raises a ``ConnectionError`` if a value can't be read, such as when a killed
-    process holds its lock, or the manager has ended or dropped it. A dict or
-    list of another manager can be one of the user, and is not read.
+    Returns ``rows`` itself if it holds none. Raises a ``ConnectionError`` if a
+    value can't be read, such as when a killed process holds its lock, or the
+    manager has ended or dropped it. A dict or list of another manager can be
+    one of the user, and is not read.
     """
     if depth:
         own = [_own_shared_rows(row, depth - 1) for row in rows]
