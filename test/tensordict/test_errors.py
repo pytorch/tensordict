@@ -1066,6 +1066,18 @@ class TestLock:
         for out in (td, td + 0, td.clone(), td.detach()):
             assert (get(out) == 2).all()
 
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    @pytest.mark.parametrize("kind", ["dense", "nested", "lazy", "typed", "typed_lazy"])
+    def test_lock_cache_memmap_again_without_folder(self, kind, num_threads, tmp_path):
+        # #4399: a loop of update_ and memmap_() without a path keeps writing into
+        # the folder, also where memmap_() moves the tensors out of it (#4405)
+        td, get = self._memmap_twice(kind, 0)
+        td.memmap_(tmp_path)
+        for i in range(1, 4):
+            td.update_(self._memmap_twice(kind, i)[0])
+            assert (get(TensorDict.load_memmap(tmp_path)) == i).all()
+            td.memmap_(num_threads=num_threads)
+
     def test_lock_cache_memmap_of_viewed(self, tmp_path):
         # #4399: a view caches the tensors of its source, also where the source
         # has cached nothing
