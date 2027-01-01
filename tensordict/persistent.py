@@ -1771,6 +1771,27 @@ class _ZarrBackend(_PersistentBackend):
                 # write below raises for it, or stores nothing
                 value = np.zeros((), dtype=dtype)
         shape = self._check_fits(node, idx, value)
+        if (
+            # perf: the bytes of a non-tensor value are 1D uint8, most entries not
+            node.ndim == 1
+            and node.dtype == np.uint8
+            and not isinstance(value, _ZarrNonTensorPayload)
+            and self._non_tensor_marker(node) is not None
+            and not node.read_only
+        ):
+            # a number or a tensor in these bytes makes the entry unreadable
+            # (#4328, #4397)
+            try:
+                selected = np.broadcast_to(False, node.shape)[original_idx].size
+            except IndexError:
+                # the write below raises for the index
+                selected = 0
+            if selected:
+                raise _InplaceWriteError(
+                    "Cannot write a tensor or a number in place into the zarr array "
+                    f"{node.name!r}, which holds a non-tensor value. To replace the "
+                    "whole entry, set it with inplace=False, or set a NonTensorData."
+                )
         if strings is not None:
             # zarr writes the str() of an array of shape (1,) into a single
             # element: drop the leading 1s, as the write would (#3851); zarr
