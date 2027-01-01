@@ -59,6 +59,7 @@ from tensordict.base import (
     _refuse_packed,
     _sync_cuda_transfer,
     _unflatten_state_dict,
+    _unwrap,
     is_compiling,
     is_dynamo_compiling,
     is_tensor_collection,
@@ -430,6 +431,7 @@ def _rebase_memmap_paths(data, old: Path, new: Path) -> None:
             node.__dict__["_path_to_memmap"] = rebase(node.__dict__["_path_to_memmap"])
         node = _unwrap(node)
         if isinstance(node, LazyStackedTensorDict):
+            node._stack_folder = rebase(node._stack_folder)
             nodes.extend(node.tensordicts)
         elif isinstance(node, TensorDict) or _is_packed(type(node)):
             node._memmap_prefix = rebase(node._memmap_prefix)
@@ -867,6 +869,27 @@ def _saved_folder(td, copy_existing: bool, return_early: bool):
     if kept and _maps_files(kept):
         return folder
     return prefix
+
+
+def _is_in_its_folder(td, nodes: list, robust: bool, share: bool) -> bool:
+    """Whether ``td``, a lazy stack or a wrapper, was saved in a folder and has all its data there still (#4405).
+
+    ``nodes`` lists the tensordicts that ``td`` holds. With ``share``, a save
+    shares the non-tensor data between processes, so it has something to do.
+    """
+    from tensordict._lazy import _find_written_tensors
+
+    td = _unwrap(td)
+    folder = getattr(td, "_stack_folder", None) or td._memmap_prefix
+    if folder is None or not (folder / "meta.json").exists():
+        return False
+    for node in nodes:
+        if share and _is_non_tensor(type(node)) or not getattr(node, "_is_memmap", 1):
+            return False
+    tensors = []  # those that are not at their place, and the counts of each Packed
+    path = os.path.join(folder.absolute(), "")
+    _find_written_tensors(td, path, tensors, robust, True, False)
+    return len(tensors) == sum(_is_packed(type(node)) for node in nodes)
 
 
 class _Serialization:
@@ -2325,7 +2348,9 @@ class _Serialization:
                 Defaults to ``None``, which writes into the directory of the
                 tensordict if it is already memory-mapped there, and otherwise
                 into anonymous shared memory, which has no file name and lasts
-                as long as the process.
+                as long as the process. A lazy stack or a
+                :class:`~tensordict.TypedTensorDict` that was loaded, or
+                unlocked since it was saved, goes into shared memory too.
             copy_existing (bool, optional): if ``False``, a leaf that is
                 already a memory-mapped tensor with a file at another path
                 raises a ``RuntimeError``, so that data on disk is not
@@ -2482,6 +2507,17 @@ class _Serialization:
                         "Cannot build a memmap TensorDict in-place. Use memmap "
                         "or memmap_like instead."
                     )
+            if (
+                prefix is None
+                and type(self) is not exact_td
+                and _is_in_its_folder(
+                    self, nodes, robust_key is not False, share_non_tensor
+                )
+            ):
+                # #4405: nothing to write, and the folder keeps its writes
+                if return_early and num_threads > 1:
+                    return TensorDictFuture([], self)
+                return self
         if num_threads > 1:
             executor = _get_shared_executor(num_threads)
             futures = []
@@ -2650,7 +2686,9 @@ class _Serialization:
                 (see ``archive``). Defaults to ``None``, which writes into the
                 directory of the tensordict if it is already memory-mapped
                 there, and otherwise into anonymous shared memory, which has no
-                file name and lasts as long as the process.
+                file name and lasts as long as the process. A lazy stack and
+                a :class:`~tensordict.TypedTensorDict` are always written into
+                shared memory then.
             copy_existing (bool, optional): if ``False``, a leaf that is
                 already a memory-mapped tensor with a file at another path
                 raises a ``RuntimeError``, so that data on disk is not

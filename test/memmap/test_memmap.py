@@ -31,15 +31,18 @@ from _utils_internal import get_available_devices, LockContention
 from tensordict import (
     _td as td_module,
     _td_memmap as td_memmap,
+    is_non_tensor,
     lazy_stack,
     LazyStackedTensorDict,
     NonTensorData,
     NonTensorStack,
+    Packed,
     tensorclass,
     TensorDict,
     TypedTensorDict,
 )
 from tensordict._base import serialization as td_serialization
+from tensordict.base import _unwrap
 from tensordict.memmap import _is_writable, MemoryMappedTensor
 from tensordict.nn import TensorDictParams
 from tensordict.utils import _get_shared_executor
@@ -3690,6 +3693,174 @@ class TestSaveAfterMove:
             TensorDict(a=td["a"][1:]).memmap_(tmp_path / "old")
         with pytest.raises(RuntimeError, match="pass copy_existing=True"):
             td.memmap_(tmp_path / "other")
+
+
+@tensorclass
+class _TC4405:
+    a: torch.Tensor
+
+
+class _State4405(TypedTensorDict):
+    a: torch.Tensor
+
+
+class TestSavedStackWithoutPath:
+    """#4405: memmap_() without a path moved a saved lazy stack or TypedTensorDict out of its folder, which then missed the later writes."""
+
+    @staticmethod
+    def _make(kind, value=0.0):
+        """A tensordict, and the part of it that is saved again."""
+        a = torch.full((2, 3), value)
+        td = TensorDict(a=a, batch_size=[2])
+        rows = [TensorDict(a=row, s="s") for row in a]
+        if kind == "lazy_of_lazy":
+            td = lazy_stack([lazy_stack(rows), lazy_stack([r.copy() for r in rows])])
+        elif kind == "lazy_dim_1":
+            td = lazy_stack([td, td.clone()], 1)
+        elif kind == "lazy_tensorclass":
+            td = lazy_stack([_TC4405(a=row, batch_size=[]) for row in a])
+        elif kind == "lazy_packed":
+            td = lazy_stack([TensorDict(p=Packed(TensorDict(a=a, batch_size=[2])))] * 1)
+        elif "lazy" in kind:
+            td = lazy_stack(rows)
+        if "typed" in kind:
+            td = _State4405.from_tensordict(td)
+        if "part" in kind:
+            td = TensorDict(n=td, batch_size=[2])
+            return td, td["n"]
+        return td, td
+
+    @staticmethod
+    def _tensors(td):
+        if isinstance(td, torch.Tensor):
+            return [td]
+        td = _unwrap(td)
+        if isinstance(td, LazyStackedTensorDict):
+            return [
+                x
+                for member in td.tensordicts
+                for x in TestSavedStackWithoutPath._tensors(member)
+            ]
+        if isinstance(td, Packed):
+            return TestSavedStackWithoutPath._tensors(td.rows)
+        return [
+            x
+            for value in td.values()
+            if not is_non_tensor(value)
+            for x in TestSavedStackWithoutPath._tensors(value)
+        ]
+
+    @staticmethod
+    def _files(path):
+        return {file: file.read_bytes() for file in path.rglob("*") if file.is_file()}
+
+    KINDS = [
+        "lazy",
+        "lazy_of_lazy",
+        "lazy_dim_1",
+        "lazy_tensorclass",
+        "lazy_packed",
+        "typed",
+        "typed_lazy",
+        "part_lazy",
+        "part_typed",
+        "part_typed_lazy",
+    ]
+
+    def _check(self, kind, save, tmp_path, **kwargs):
+        td, part = self._make(kind)
+        path = tmp_path / "td"
+        if save == "atomic":
+            td.memmap_(path, atomic=True)
+        elif save == "memmap":
+            td = td.memmap(path)
+            part = td["n"] if "part" in kind else td
+        else:
+            td.memmap_(path)
+        tensors = self._tensors(part)
+        for i in range(1, 4):
+            for x in self._tensors(part):
+                x.fill_(i)
+            before = self._files(path)
+            out = part.memmap_(**kwargs)
+            assert (out.result() if "return_early" in kwargs else out) is part
+            assert self._files(path) == before
+            assert all(x is y for x, y in zip(self._tensors(part), tensors))
+            part.update_(self._make(kind, i + 10.0)[1])
+            for t in (part, TensorDict.load_memmap(path)):
+                assert all((x == i + 10).all() for x in self._tensors(t))
+
+    @pytest.mark.parametrize("kind", KINDS)
+    @pytest.mark.parametrize(
+        "save", ["memmap_", "memmap", pytest.param("atomic", marks=_posix_only)]
+    )
+    def test_stays_in_folder(self, kind, save, tmp_path):
+        self._check(kind, save, tmp_path)
+
+    @pytest.mark.parametrize("kind", ["lazy_dim_1", "typed"])
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"num_threads": 2},
+            {"num_threads": 2, "return_early": True},
+            {"copy_existing": True},
+            {"share_non_tensor": True},
+        ],
+        ids=["threads", "return_early", "copy_existing", "share_non_tensor"],
+    )
+    def test_stays_in_folder_options(self, kind, kwargs, tmp_path):
+        self._check(kind, "memmap_", tmp_path, **kwargs)
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "by_hand",
+            "slice",
+            "loaded",
+            "unlocked",
+            "part_unlocked",
+            "part_elsewhere",
+            "gone",
+            "other_names",
+            "share",
+            "memmap",
+        ],
+    )
+    def test_leaves_folder(self, case, tmp_path):
+        # In any doubt, memmap_() without a path still goes into shared memory,
+        # and so does memmap(), which programs use to copy a lazy stack
+        path = tmp_path / "td"
+        kwargs = {}
+        td = lazy_stack([TensorDict({"n": {"a/b": torch.zeros(3)}, "s": "s"})] * 1)
+        td = lazy_stack([td[0], td[0].clone()])
+        if case == "by_hand":
+            for i, member in enumerate(td.tensordicts):
+                member.memmap_(path / str(i))
+        else:
+            td.memmap_(path)
+        if case == "slice":
+            td = td[:1]
+        elif case == "loaded":
+            td = TensorDict.load_memmap(path)
+        elif case == "unlocked":
+            td.unlock_()
+        elif case == "part_unlocked":
+            td[1]["n"].unlock_()
+        elif case == "part_elsewhere":
+            td[1]["n"].memmap_(tmp_path / "n", copy_existing=True)
+        elif case == "gone":
+            path.rename(tmp_path / "moved")
+            path = tmp_path / "moved"
+        elif case == "other_names":
+            kwargs = {"robust_key": False}
+        elif case == "share":
+            kwargs = {"share_non_tensor": True}
+        before = self._files(tmp_path)
+        out = td.memmap(**kwargs) if case == "memmap" else td.memmap_(**kwargs)
+        assert out.is_memmap() and out.is_locked and out[-1]["n"].is_locked
+        for x in self._tensors(out):
+            x.fill_(1)
+        assert self._files(tmp_path) == before
 
 
 @tensorclass
