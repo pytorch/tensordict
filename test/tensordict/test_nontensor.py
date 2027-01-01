@@ -5643,6 +5643,126 @@ class TestNonTensorData:
         td.update_({"s": "new"})
         assert td["s"] == "new"
 
+    @pytest.mark.parametrize(
+        "value", ["abc", 3, 1.5, True, [1, "a"], {"k": 1}], ids=lambda v: str(type(v))
+    )
+    @pytest.mark.parametrize("strategy", ["shared", "memmap"])
+    def test_shared_state_dict_saved(self, value, strategy):
+        # #4421: torch.save of the state dict raised for a string or a number. With
+        # a list or dict, the file held a proxy, which ends with its process
+        def make(value):
+            entry = NonTensorData(value, batch_size=[2])
+            nested = TensorDict(v=entry.clone(), batch_size=[2])
+            return TensorDict(x=torch.ones(2), v=entry, n=nested, batch_size=[2])
+
+        td = make(value)
+        if strategy == "shared":
+            td.share_memory_()
+        else:
+            td.memmap_(share_non_tensor=True)
+        sd = td.state_dict()
+        td.update_(make(type(value)()))
+        td.update_(make(value))
+        file = io.BytesIO()
+        torch.save(sd, file)
+        file.seek(0)
+        for copy in (
+            torch.load(file, weights_only=True),
+            pickle.loads(pickle.dumps(sd)),
+            deepcopy(sd),
+        ):
+            loaded = make(type(value)()).load_state_dict(copy)
+            for key in ("v", ("n", "v")):
+                assert loaded[key] == value
+                assert type(loaded[key]) is type(value)
+        # as before, a deep copy has a dict, and a shallow one the shared object
+        state = sd._metadata["v"]["_non_tensor"]
+        assert type(deepcopy(state)) is type(shallow_copy(state)) is dict
+        assert shallow_copy(state)["data"] is state["data"]
+
+    def test_shared_state_dict_saved_proxies(self):
+        # #4421: a proxy that is the value of a MetaData[T], or whose process has
+        # ended, stays as it is
+        manager = mp.Manager()
+        ended, own = manager.dict(k=1), mp.Manager().list([1])
+        td = TensorDict(s="abc", own=MetaData[type(own)](own)).share_memory_()
+        loaded = pickle.loads(pickle.dumps(td.state_dict()))._metadata
+        assert loaded["s"]["_non_tensor"]["data"] == "abc"
+        assert type(loaded["own"]["_non_tensor"]["data"]) is type(own)
+        td = TensorDict(s="abc", d=NonTensorData({})).share_memory_()
+        td.get("d")._non_tensordict["data"] = ended
+        manager.shutdown()
+        assert b"DictProxy" in pickle.dumps(td.state_dict())
+
+    @staticmethod
+    def _load_and_write(sd, queue):
+        td = TensorDict(s="", d=NonTensorData({})).share_memory_()
+        td.load_state_dict(sd)
+        td.update_({"s": td["s"] + "b", "d": NonTensorData({**td["d"], "b": 2})})
+        td = TensorDict(d=NonTensorData({})).share_memory_()
+        td.load_state_dict(queue.get(timeout=60))
+        td.update_({"d": NonTensorData({**td["d"], "c": 3})})
+
+    def test_shared_state_dict_in_other_process(self):
+        # #4421: the state dict that another process gets holds the shared
+        # objects, as before
+        td = TensorDict(s="a", d=NonTensorData({"a": 1})).share_memory_()
+        queue = mp.Queue()
+        queue.put(td.exclude("s").state_dict())
+        process = mp.Process(target=self._load_and_write, args=(td.state_dict(), queue))
+        process.start()
+        process.join()
+        assert process.exitcode == 0
+        assert td["s"] == "ab" and td["d"] == {"a": 1, "b": 2, "c": 3}
+
+    @staticmethod
+    def _write_until_killed(td, size):
+        while True:
+            for char in "ab":
+                td.update_({"s": char * size})
+
+    @pytest.mark.parametrize("size", [20, 1000])
+    def test_shared_state_dict_saved_during_write(self, size):
+        # #4421: the file holds the old or the new string, and no mix of them
+        td = TensorDict(s="a" * size).share_memory_()
+        sd = td.state_dict()
+        process = mp.Process(target=self._write_until_killed, args=(td, size))
+        process.start()
+        try:
+            values = set()
+            end = time.monotonic() + 60
+            while len(values) < 2 and time.monotonic() < end:
+                for _ in range(200):
+                    loaded = pickle.loads(pickle.dumps(sd))
+                    values.add(loaded._metadata["s"]["_non_tensor"]["data"])
+        finally:
+            process.kill()
+            process.join()
+        assert values == {"a" * size, "b" * size}
+
+    @staticmethod
+    def _hold_lock(td, ready):
+        with td.get("s")._non_tensordict["data"].get_lock():
+            ready.set()
+            time.sleep(600)
+
+    def test_shared_state_dict_saved_lock_held(self):
+        # #4421: a process that was killed can hold the lock of a string for ever.
+        # The string can't be read then, and torch.save raises
+        td = TensorDict(s="abc").share_memory_()
+        sd = td.state_dict()
+        assert deepcopy(sd)._metadata["s"]["_non_tensor"]["data"] == "abc"
+        ready = mp.Event()
+        process = mp.Process(target=self._hold_lock, args=(td, ready))
+        process.start()
+        try:
+            assert ready.wait(60)
+        finally:
+            process.kill()
+            process.join()
+        with pytest.raises(RuntimeError, match="objects should only be shared"):
+            torch.save(sd, io.BytesIO())
+
     @pytest.mark.parametrize("legacy", [False, True])
     @pytest.mark.parametrize("share_dest", [False, True])
     @pytest.mark.parametrize("source_kind", ["memmap", "memmap_shared", "shared"])
