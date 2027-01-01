@@ -1415,6 +1415,25 @@ def _holds_plain_tensors(td) -> bool:
     )
 
 
+def _is_plain_non_tensor(entry) -> bool:
+    """Whether ``entry`` is non-tensor data that holds no tensor, as its value or in a field of a subclass.
+
+    The device of such an entry says nothing about where its data is: one
+    :class:`~tensordict.NonTensorStack` can hold entries of several devices
+    (#4425). ``to(device, inplace=True)`` leaves the device of its members, as
+    other tensordicts can hold them too.
+    """
+    if not is_non_tensor(entry):
+        return False
+    if isinstance(entry, LazyStackedTensorDict):
+        return all(_is_plain_non_tensor(member) for member in entry.tensordicts)
+    # the stored value: reading a shared one would wait for its lock
+    value = entry._non_tensordict.get("data")
+    return entry._tensordict.is_empty() and not (
+        isinstance(value, Tensor) or _is_tensor_collection(type(value))
+    )
+
+
 def _sources_as_read(sources, dests, is_leaf, update_batch_size):
     """``sources``, for an update whose step ``i`` writes ``sources[i]`` into ``dests[i]`` (#4064).
 
@@ -2728,7 +2747,8 @@ class LazyStackedTensorDict(TensorDictBase):
         # loop, which reads the batch size and the device of each member whose
         # type is exactly TensorDict from its attributes: they are what the two
         # properties return. The checks that follow the reads are the same in
-        # both loops: keep them identical.
+        # both loops: keep them identical, except that non-tensor entries, which
+        # only the second loop meets first, can be on different devices.
         if num_tds > 1:
             if type(td0) is TensorDict and not is_compiling():
                 for td in tensordicts[1:]:
@@ -2771,7 +2791,9 @@ class LazyStackedTensorDict(TensorDictBase):
                         )
                     _bs = td.batch_size
                     _device = td.device
-                    if device != _device:
+                    if device != _device and not (
+                        _is_plain_non_tensor(td0) and _is_plain_non_tensor(td)
+                    ):
                         raise RuntimeError(
                             f"devices differ, got {device} and {_device}"
                         )
