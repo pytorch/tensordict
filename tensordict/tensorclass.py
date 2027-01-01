@@ -10096,24 +10096,27 @@ def _finish_cut_request(connection) -> None:
     connection.close()
 
 
-@contextlib.contextmanager
-def _whole_requests(proxy):
+class _WholeRequests:
     """Keeps the requests to the process of ``proxy`` apart if an exception, such as a KeyboardInterrupt, cuts one short.
 
     multiprocessing keeps one connection per thread, for all shared dicts and
     lists. The answer to the request would still arrive there, and the next
     request would take it for its own. So the next request gets a new connection.
     """
-    local = proxy._tls.__dict__
-    try:
-        if "cut" in local:
-            _finish_cut_request(local["cut"])
-            del local["cut"]
-        yield
-    except BaseException:
-        if "connection" in local:
-            local["cut"] = local.pop("connection")
-        raise
+
+    __slots__ = ("local",)
+
+    def __init__(self, proxy):
+        self.local = proxy._tls.__dict__
+
+    def __enter__(self):
+        if "cut" in self.local:
+            _finish_cut_request(self.local["cut"])
+            del self.local["cut"]
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        if exc_type is not None and "connection" in self.local:
+            self.local["cut"] = self.local.pop("connection")
 
 
 def _share_memory_nontensor(data, manager: multiprocessing.managers.SyncManager | None):
@@ -10128,7 +10131,7 @@ def _share_memory_nontensor(data, manager: multiprocessing.managers.SyncManager 
         return mp.Value(ctypes.c_double, data)
     if isinstance(data, dict):
         result = (manager or _mp_manager()).dict()
-        with _whole_requests(result):
+        with _WholeRequests(result):
             result.update(data)
         return result
     if isinstance(data, str):
@@ -10138,7 +10141,7 @@ def _share_memory_nontensor(data, manager: multiprocessing.managers.SyncManager 
         return result
     if isinstance(data, list):
         result = (manager or _mp_manager()).list()
-        with _whole_requests(result):
+        with _WholeRequests(result):
             result.extend(data)
         return result
     # bytes also end up here: a c_char array would be read back as a str.
@@ -10207,10 +10210,10 @@ def _from_shared_nontensor(nontensor):
     # one request to the manager: list() and dict() make one for each item, and
     # another process can write in between
     if isinstance(nontensor, multiprocessing.managers.ListProxy):
-        with _whole_requests(nontensor):
+        with _WholeRequests(nontensor):
             return nontensor[:]
     if isinstance(nontensor, multiprocessing.managers.DictProxy):
-        with _whole_requests(nontensor):
+        with _WholeRequests(nontensor):
             return nontensor.copy()
     return nontensor
 
@@ -10392,11 +10395,11 @@ def _update_shared_nontensor(nontensor, val, *, clear=True):
     if isinstance(nontensor, multiprocessing.managers.ListProxy):
         # read val first: it can be nontensor itself
         val = list(_from_shared_nontensor(val))
-        with _whole_requests(nontensor):
+        with _WholeRequests(nontensor):
             nontensor[:] = val
     elif isinstance(nontensor, multiprocessing.managers.DictProxy):
         val = dict(_from_shared_nontensor(val))
-        with _whole_requests(nontensor):
+        with _WholeRequests(nontensor):
             if val and not clear:
                 nontensor.update(val)
                 if len(nontensor) == len(val):
