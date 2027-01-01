@@ -2844,8 +2844,8 @@ class TestNonTensorData:
             rows = lazy_stack([rows, rows.clone()], 1)
         td = td.consolidate()
         # A write of tensors, or of the same string, keeps it consolidated
-        td["m", "n", "x"][:] = 2
-        td["m", "n"][:] = td["m", "n"].clone()
+        td.set_at_(("m", "n", "x"), 2.0, 0)
+        td.set_at_(("m", "n", "s"), "old", 0)
         assert td.is_consolidated()
         if write == "nested_setitem":
             td["m", "n"][:] = rows["m", "n"]
@@ -2870,6 +2870,18 @@ class TestNonTensorData:
         ):
             assert loaded["m", "n", "s"].tolist() == expected
             assert (loaded["m", "n", "x"] == td["m", "n", "x"]).all()
+
+    def test_consolidated_stack_out_tensors(self):
+        # #4375: torch.stack(out=) replaces a tensorclass, but writes its tensors
+        # into the consolidated storage, which stays valid
+        def make(x):
+            n = _Rows(x=x, s=None, batch_size=[2])
+            return TensorDict(m=TensorDict(n=n, batch_size=[2]), batch_size=[2])
+
+        td = make(torch.zeros(2)).consolidate()
+        torch.stack(list(make(torch.ones(2)).unbind(0)), 0, out=td)
+        assert td.is_consolidated()
+        assert pickle.loads(pickle.dumps(td))["m", "n"].x.tolist() == [1, 1]
 
     @pytest.mark.parametrize("layout", ["1d", "nd_members", "stack_dim1", "nested"])
     @pytest.mark.parametrize("mode", ["plain", "locked", "memmap", "memmap_shared"])
