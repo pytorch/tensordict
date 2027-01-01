@@ -2824,6 +2824,53 @@ class TestNonTensorData:
         # The consolidated metadata holds the old values
         assert not td.is_consolidated()
 
+    @pytest.mark.parametrize("nested", ["tensordict", "tensorclass", "lazy_stack"])
+    @pytest.mark.parametrize(
+        "write", ["nested_setitem", "setitem", "set_at_", "update_at_", "stack_out"]
+    )
+    def test_consolidated_nested_rows(self, nested, write):
+        # #4375: one string per row, written into a nested entry that held one
+        # string for the whole batch, was lost by pickle and torch.save
+        def make(x, s):
+            cls = _Rows if nested == "tensorclass" else TensorDict
+            n = cls(x=x, s=s, batch_size=[2])
+            return TensorDict(m=TensorDict(n=n, batch_size=[2]), batch_size=[2])
+
+        old = NonTensorData("old", batch_size=[2])
+        td = make(torch.zeros(2), old)
+        rows = make(torch.ones(2), NonTensorStack("a", "b"))
+        if nested == "lazy_stack":
+            td = lazy_stack([td, td.clone()], 1)
+            rows = lazy_stack([rows, rows.clone()], 1)
+        td = td.consolidate()
+        # A write of tensors, or of the same string, keeps it consolidated
+        td["m", "n", "x"][:] = 2
+        td["m", "n"][:] = td["m", "n"].clone()
+        assert td.is_consolidated()
+        if write == "nested_setitem":
+            td["m", "n"][:] = rows["m", "n"]
+        elif write == "setitem":
+            td[:] = rows
+        elif write == "set_at_":
+            td.set_at_(("m", "n", "s"), rows["m", "n", "s"], slice(None))
+        elif write == "update_at_":
+            td.update_at_(rows, slice(None))
+        else:
+            torch.stack(list(rows.unbind(0)), 0, out=td)
+        expected = rows["m", "n", "s"].tolist()
+        assert td["m", "n", "s"].tolist() == expected
+        assert not td.is_consolidated()
+        buffer = io.BytesIO()
+        torch.save(td, buffer)
+        buffer.seek(0)
+        for loaded in (
+            pickle.loads(pickle.dumps(td)),
+            torch.load(buffer, weights_only=False),
+            td.consolidate(),
+        ):
+            assert loaded["m", "n", "s"].tolist() == expected
+            assert (loaded["m", "n", "x"] == td["m", "n", "x"]).all()
+
     @pytest.mark.parametrize("layout", ["1d", "nd_members", "stack_dim1", "nested"])
     @pytest.mark.parametrize("mode", ["plain", "locked", "memmap", "memmap_shared"])
     @pytest.mark.parametrize("write", ["update_", "copy_"])
