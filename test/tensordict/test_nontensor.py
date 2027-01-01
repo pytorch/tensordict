@@ -2824,6 +2824,112 @@ class TestNonTensorData:
         # The consolidated metadata holds the old values
         assert not td.is_consolidated()
 
+    @pytest.mark.parametrize("nested", ["tensordict", "tensorclass"])
+    @pytest.mark.parametrize(
+        "write",
+        ["nested_setitem", "setitem", "set_at_", "update_at_", "load_state_dict"],
+    )
+    def test_consolidated_nested_rows(self, nested, write):
+        # #4375: one string per row, written into a nested entry that held one
+        # string for the whole batch, was lost by pickle and torch.save
+        def make(x, s):
+            cls = _Rows if nested == "tensorclass" else TensorDict
+            n = cls(x=x, s=s, batch_size=[2])
+            return TensorDict(m=TensorDict(n=n, batch_size=[2]), batch_size=[2])
+
+        old = NonTensorData("old", batch_size=[2])
+        td = make(torch.zeros(2), old).consolidate()
+        rows = make(torch.ones(2), NonTensorStack("a", "b"))
+        td.set_at_(("m", "n", "x"), 2.0, 0)  # a write of tensors keeps it
+        assert td.is_consolidated()
+        if write == "nested_setitem":
+            td["m", "n"][:] = rows["m", "n"]
+        elif write == "setitem":
+            td[:] = rows
+        elif write == "set_at_":
+            td.set_at_(("m", "n", "s"), rows["m", "n", "s"], slice(None))
+        elif write == "update_at_":
+            td.update_at_(rows, slice(None))
+        else:
+            td.load_state_dict(rows.state_dict())
+        expected = rows["m", "n", "s"].tolist()
+        assert td["m", "n", "s"].tolist() == expected
+        assert not td.is_consolidated()
+        buffer = io.BytesIO()
+        torch.save(td, buffer)
+        buffer.seek(0)
+        for loaded in (
+            pickle.loads(pickle.dumps(td)),
+            torch.load(buffer, weights_only=False),
+            td.consolidate(),
+        ):
+            assert loaded["m", "n", "s"].tolist() == expected
+            assert (loaded["m", "n", "x"] == td["m", "n", "x"]).all()
+
+    def test_consolidated_nested_tensor_in_row(self):
+        # #4375: a tensor written into one row also replaces the entry
+        n = TensorDict(s=NonTensorData("old", batch_size=[2]), batch_size=[2])
+        td = TensorDict(n=n, batch_size=[2]).consolidate()
+        td.set_at_(("n", "s"), torch.tensor(1.0), 0)
+        assert not td.is_consolidated()
+        loaded = pickle.loads(pickle.dumps(td))
+        assert loaded["n", "s"].tolist() == td["n", "s"].tolist() == [1.0, "old"]
+
+    class _SavesItself:
+        """An argument of a process that pickles its tensordict by torch.save."""
+
+        def __init__(self, td):
+            self.td = td
+
+        def __getstate__(self):
+            buffer = io.BytesIO()
+            torch.save(self.td, buffer)
+            return buffer.getvalue()
+
+        def __setstate__(self, state):
+            self.td = torch.load(io.BytesIO(state), weights_only=False)
+
+    @staticmethod
+    def _read_and_fill(td, saved, queue):
+        queue.put((td["n", "s"].tolist(), saved.td["n", "s"].tolist()))
+        td["n", "x"].fill_(2)
+
+    @pytest.mark.slow
+    @pytest.mark.parametrize("value", ["old", "new"])
+    def test_consolidated_nested_rows_spawn(self, value):
+        # #4375: the record made for the pickle was closed before the process
+        # that gets td as an argument opened it, and the process crashed
+        n = TensorDict(
+            x=torch.zeros(2), s=NonTensorData("old", batch_size=[2]), batch_size=[2]
+        )
+        td = TensorDict(n=n, batch_size=[2]).consolidate()
+        td.set_at_(("n", "s"), value, 0)
+        assert not td.is_consolidated()
+        ctx = mp.get_context("spawn")
+        queue = ctx.Queue()
+        saved = self._SavesItself(td)
+        process = ctx.Process(target=self._read_and_fill, args=(td, saved, queue))
+        process.start()
+        try:
+            assert queue.get(timeout=60) == ([value, "old"], [value, "old"])
+            process.join(60)
+            assert process.exitcode == 0
+        finally:
+            process.kill()
+            process.join()
+        assert (td["n", "x"] == 2).all()
+
+    def test_consolidated_stack_out_same_string(self):
+        # #4375: torch.stack(out=) with the strings that td holds keeps the
+        # consolidated record, so a pickled copy shares memory as before
+        n = TensorDict(
+            x=torch.zeros(2), s=NonTensorData("a", batch_size=[2]), batch_size=[2]
+        )
+        td = TensorDict(n=n, batch_size=[2]).consolidate()
+        torch.stack([row.clone() for row in td.unbind(0)], 0, out=td)
+        assert td.is_consolidated()
+        assert pickle.loads(pickle.dumps(td))["n", "s"] == "a"
+
     @pytest.mark.parametrize("layout", ["1d", "nd_members", "stack_dim1", "nested"])
     @pytest.mark.parametrize("mode", ["plain", "locked", "memmap", "memmap_shared"])
     @pytest.mark.parametrize("write", ["update_", "copy_"])
