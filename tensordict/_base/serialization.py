@@ -2308,6 +2308,11 @@ class _Serialization:
         into its leaves in place, but you cannot add, remove or replace an
         entry. Once it is unlocked, :meth:`~.is_memmap` returns ``False``.
 
+        Two tensordicts can share a string or another non-tensor entry, as
+        after ``other = td.select("name")``. If both are saved in place, a
+        later write to it reaches only the directory of the second save,
+        without an error. Use ``td.select("name").clone()`` to avoid this.
+
         An entry named ``"shape"``, ``"device"`` or ``"_type"``, at any depth,
         is not restored by :meth:`~.load_memmap`, and writing it to a
         directory warns (see :meth:`~.memmap`).
@@ -2442,6 +2447,7 @@ class _Serialization:
                 ),
                 existsok=existsok,
             )
+        nodes = []
         if not is_dynamo_compiling():
             # #3896: a TensorDictParams at any depth refuses an in-place
             # memmap before anything is written. Once the types are
@@ -2488,6 +2494,10 @@ class _Serialization:
                         "Cannot build a memmap TensorDict in-place. Use memmap "
                         "or memmap_like instead."
                     )
+            if prefix is None:
+                # The leaves can leave their folder (#4405), and the caches
+                # still hold its files: keep the writes that reach them
+                nodes = []
         if num_threads > 1:
             executor = _get_shared_executor(num_threads)
             futures = []
@@ -2512,10 +2522,10 @@ class _Serialization:
                 concurrent.futures.wait(futures)
                 raise
             if not return_early:
-                _finish_threaded_save(save, futures)
+                _finish_threaded_save(save, futures, nodes)
                 return result
             future = TensorDictFuture(futures, result)
-            future._on_result = lambda: _complete_save(save)
+            future._on_result = lambda: _complete_save(save, nodes)
             return future
         result, save = _memmap_top_level(
             self,
@@ -2529,7 +2539,7 @@ class _Serialization:
             existsok=existsok,
             robust_key=robust_key,
         )
-        _complete_save(save)
+        _complete_save(save, nodes)
         return _td_method(result, "lock_")()
 
     def save(

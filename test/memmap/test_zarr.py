@@ -2290,6 +2290,67 @@ class TestZarrNonTensor:
         assert ztd["a"].tolist() == [0.0, 0.0]
         ztd.close()
 
+    # #4397, #4328: a number or a tensor written in place over a non-tensor value
+    # went into the bytes of its JSON or pickle, and the entry became unreadable
+    @pytest.mark.parametrize("old", [0.1, 12, True, None, "hello", {"a": 1}, {1, 2}])
+    @pytest.mark.parametrize("key", ["s", ("n", "s")])
+    @pytest.mark.parametrize("locked", [False, True])
+    @pytest.mark.parametrize(
+        "write",
+        [
+            lambda td, key: td.__setitem__(key, 0.05),
+            lambda td, key: td.set_(key, 5),
+            lambda td, key: td.update({key: torch.tensor(True)}, inplace=True),
+            lambda td, key: td.set_at_(key, torch.tensor(7.0), 0),
+            lambda td, key: td.set_at_(key, 7, torch.tensor([-1])),
+            lambda td, key: td.update_at_({key: torch.ones(2)}, slice(0, 2)),
+        ],
+        ids=["setitem", "set_", "update", "set_at_", "tensor_index", "update_at_"],
+    )
+    def test_set_tensor_over_nontensor_raises(self, tmp_path, old, key, locked, write):
+        path = tmp_path / "s.zarr"
+        td = TensorDict(a=torch.zeros(3))
+        td[key] = NonTensorData(old)
+        ztd = td.to_zarr(path)
+        if locked:
+            ztd.lock_()
+        with pytest.raises(ValueError, match="which holds a non-tensor value"):
+            write(ztd, key)
+        assert ztd[key] == old
+        ztd = PersistentTensorDict.from_zarr(path, mode="r+", allow_pickle=True)
+        assert ztd[key] == old
+        # the ways that the error names replace the entry
+        ztd[key] = NonTensorData(0.05)
+        assert ztd[key] == 0.05
+        with pytest.warns(UserWarning, match="Replacing an array"):
+            ztd.set(key, 0.5, inplace=False)
+        assert ztd[key].tolist() == 0.5
+
+    # #4328: a write that selects nothing returns, and a bad index, a value that
+    # does not fit, a nested tensordict and a read-only store keep their own errors
+    def test_set_tensor_over_nontensor_other_errors(self, tmp_path):
+        path = tmp_path / "s.zarr"
+        n = TensorDict(b=torch.ones(3))
+        ztd = TensorDict(a=torch.zeros(3), s="hello", n=n).to_zarr(path)
+        # zarr 3.1.1 raises an AssertionError
+        with pytest.raises((TypeError, AssertionError)):
+            ztd["n"] = torch.zeros(3)
+        assert ztd["n", "b"].tolist() == [1.0, 1.0, 1.0]
+        mask = torch.zeros(7, dtype=torch.bool)
+        for idx in (slice(0, 0), mask):
+            assert ztd.set_at_("s", torch.tensor(7.0), idx) is ztd
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", "Indexing a zarr.Array", UserWarning)
+            with pytest.raises(IndexError):
+                ztd.set_at_("s", torch.tensor(7.0), 99)
+        with pytest.raises(RuntimeError, match="Cannot write a value of shape"):
+            ztd.set_("s", torch.ones(3))
+        assert ztd["s"] == "hello"
+        ztd = PersistentTensorDict.from_zarr(path, mode="r")
+        with pytest.raises(ValueError, match="read-only"):
+            ztd.set_("s", 0.05)
+        assert ztd["s"] == "hello"
+
     def test_foreign_column_as_stack(self, tmp_path):
         # a string column that another tool wrote, one string per row, reads
         # as a NonTensorStack of its rows with non_tensor_as_stack=True (#2545)
