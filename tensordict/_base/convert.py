@@ -882,6 +882,11 @@ class _Conversion:
                 one :class:`~tensordict.NonTensorData` that holds the whole
                 dataset. Defaults to ``False``.
 
+        .. note::
+            A nested tensordict gets only the names of the batch dimensions
+            that it shares with the root. Set the others again on a copy, such
+            as the one that :meth:`~.to_tensordict` gives.
+
         Returns:
             A :class:`~tensordict.PersistentTensorDict` backed by the file.
 
@@ -971,6 +976,11 @@ class _Conversion:
                 ``None`` rejects them, as ``False`` does (since TensorDict
                 0.17). Tensor and JSON entries are unaffected. Defaults to
                 ``None``.
+
+        .. note::
+            A nested tensordict gets only the names of the batch dimensions
+            that it shares with the root. Set the others again on a copy, such
+            as the one that :meth:`~.to_tensordict` gives.
 
         Returns:
             A :class:`~tensordict.PersistentTensorDict` backed by the store.
