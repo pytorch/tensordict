@@ -1879,14 +1879,14 @@ class TensorDict(TensorDictBase):
                         value, check_shape=True, non_blocking=non_blocking, key=key
                     )
         if not inplace:
-            is_locked = self._is_locked
-            if is_locked and not ignore_lock:
-                raise RuntimeError(_LOCK_ERROR)
+            if self._is_locked:
+                if not ignore_lock:
+                    raise RuntimeError(_LOCK_ERROR)
+                if not is_compiling() and is_non_tensor(value):
+                    # A lock parent can hold the consolidated record (#4375)
+                    self._mark_consolidated_stale()
             self._tensordict[key] = value
-            if hasattr(self, "_consolidated") or (
-                # a lock parent can hold the record of a nested tensordict
-                is_locked and not is_compiling() and is_non_tensor(value)
-            ):
+            if hasattr(self, "_consolidated"):
                 # An unpickled consolidated copy is not locked
                 self._mark_consolidated_stale()
         else:

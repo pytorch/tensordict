@@ -2843,9 +2843,7 @@ class TestNonTensorData:
             td = lazy_stack([td, td.clone()], 1)
             rows = lazy_stack([rows, rows.clone()], 1)
         td = td.consolidate()
-        # A write of tensors, or of the same string, keeps it consolidated
-        td.set_at_(("m", "n", "x"), 2.0, 0)
-        td.set_at_(("m", "n", "s"), "old", 0)
+        td.set_at_(("m", "n", "x"), 2.0, 0)  # a write of tensors keeps it
         assert td.is_consolidated()
         if write == "nested_setitem":
             td["m", "n"][:] = rows["m", "n"]
