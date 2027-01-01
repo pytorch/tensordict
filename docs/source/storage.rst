@@ -459,18 +459,19 @@ the batch size is ``[500]`` here. In a file that another program or an older
 tensordict wrote, ``from_h5`` infers each batch size from the entries, or
 gives every nested tensordict the ``batch_size`` that is passed.
 
-A nested tensordict gets only the names of the dimensions that it shares with
-the root. If it has more batch dimensions, these have no names after
-``from_h5`` or ``from_zarr``, although the file stores them. Set them again on
-a copy:
+There is one exception: ``from_h5`` and ``from_zarr`` restore only the names
+of the dimensions that a nested tensordict shares with the root. Its other
+batch dimensions have no names, although the file stores them. If the root has
+batch size ``[]``, all the names of nested tensordicts are lost. Set the names
+again each time you open the file:
 
   >>> nested = TensorDict(y=torch.zeros(2, 3), batch_size=[2, 3], names=["b", "t"])
   >>> td = TensorDict(n=nested, batch_size=[2], names=["b"])
   >>> td.to_h5(root / "names.h5").close()
-  >>> copy = TensorDict.from_h5(root / "names.h5").to_tensordict()
-  >>> copy["n"].names
+  >>> td = TensorDict.from_h5(root / "names.h5")
+  >>> td["n"].names
   ['b', None]
-  >>> copy["n"].names = ["b", "t"]
+  >>> td["n"].names = ["b", "t"]
 
 :meth:`~tensordict.TensorDictBase.memmap` and
 :meth:`~tensordict.TensorDictBase.load_memmap` keep all the names.
@@ -495,10 +496,10 @@ Like HDF5, zarr holds dense tensors with numpy dtypes only: writing a
 
 :meth:`~tensordict.TensorDictBase.to_zarr` writes a tensordict, and
 :meth:`~tensordict.TensorDictBase.from_zarr` reads it back. ``to_zarr`` stores
-the batch size and the dimension names in the attributes of the store, so
-``from_zarr`` restores them, except for some names of nested tensordicts (see
-`HDF5`_). For a store written by another tool (xarray, zarr), ``from_zarr`` infers the
-batch size:
+the batch size and the dimension names in the attributes of the store, and
+``from_zarr`` restores them. Nested tensordicts can lose some names, as with
+`HDF5`_. For a store written by another tool (xarray, zarr), ``from_zarr``
+infers the batch size:
 
   >>> td_zarr = td_mem.to_zarr(root / "data.zarr")
   >>> TensorDict.from_zarr(root / "data.zarr").batch_size

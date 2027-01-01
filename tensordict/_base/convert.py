@@ -866,8 +866,9 @@ class _Conversion:
                 Exclusive with ``auto_batch_size``. A file written by
                 :meth:`~.to_h5` stores the batch sizes and the dim names, and
                 ``from_h5`` restores them, as ``from_zarr`` does (since
-                TensorDict 0.17): with ``batch_size``, only the nested
-                tensordicts get their stored batch sizes, and with
+                TensorDict 0.17), except some names of nested tensordicts (see
+                the note below). With ``batch_size``, only the nested
+                tensordicts get their stored batch sizes. With
                 ``auto_batch_size=True``, the batch sizes are inferred from the
                 stored ones, which an empty tensordict or a non-tensor entry
                 keeps. Defaults to ``None``: in a file that another program
@@ -884,8 +885,8 @@ class _Conversion:
 
         .. note::
             A nested tensordict gets only the names of the batch dimensions
-            that it shares with the root. Set the others again on a copy, such
-            as the one that :meth:`~.to_tensordict` gives.
+            that it shares with the root. Set the others again after opening:
+            ``td["nested"].names = ["batch", "time"]``.
 
         Returns:
             A :class:`~tensordict.PersistentTensorDict` backed by the file.
@@ -979,8 +980,8 @@ class _Conversion:
 
         .. note::
             A nested tensordict gets only the names of the batch dimensions
-            that it shares with the root. Set the others again on a copy, such
-            as the one that :meth:`~.to_tensordict` gives.
+            that it shares with the root. Set the others again after opening:
+            ``td["nested"].names = ["batch", "time"]``.
 
         Returns:
             A :class:`~tensordict.PersistentTensorDict` backed by the store.
@@ -3429,7 +3430,8 @@ class _Conversion:
         tensordict keeps the batch size and the names of the batch dimensions,
         and the file stores them in the attributes of each group. Requires
         ``h5py``. :meth:`~.from_h5` opens the file again and restores them
-        (since TensorDict 0.17). See :ref:`saving`.
+        (since TensorDict 0.17), except some names of nested tensordicts: see
+        its note. See :ref:`saving`.
 
         For a lazy stack, only the keys that :meth:`~.keys` lists, the keys
         that every stacked tensordict has, are written: the other keys are
@@ -3481,8 +3483,9 @@ class _Conversion:
         Each leaf becomes an array of the store, and each nested tensordict a
         group. An existing store at ``filename`` is overwritten. The batch
         size and the names of the batch dimensions are saved in the store
-        attributes, so that :meth:`~.from_zarr` restores them. Requires
-        ``zarr>=3.1.1``. See :ref:`saving`.
+        attributes, so that :meth:`~.from_zarr` restores them, except some
+        names of nested tensordicts: see its note. Requires ``zarr>=3.1.1``.
+        See :ref:`saving`.
 
         For a lazy stack, only the keys that :meth:`~.keys` lists, the keys
         that every stacked tensordict has, are written: the other keys are
