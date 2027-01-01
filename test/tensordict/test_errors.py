@@ -8,6 +8,7 @@ import argparse
 import gc
 import os
 import re
+import sys
 import threading
 import warnings
 
@@ -19,6 +20,7 @@ from tensordict import (
     LazyStackedTensorDict,
     NonTensorData,
     NonTensorStack,
+    Packed,
     pad_sequence,
     TensorClass,
     tensorclass,
@@ -975,6 +977,126 @@ class TestLock:
             assert (td.flatten_keys()["a"] == expected).all()
             assert (td.detach()["a"] == expected).all()
             td.update_(TensorDict(a=torch.full((3,), 7.0), batch_size=[3]))
+
+    class _X4399(TypedTensorDict):
+        x: torch.Tensor
+
+    @staticmethod
+    def _memmap_twice(kind, value):
+        """A tensordict of ``kind`` filled with ``value``, and a function that gives the tensors of one."""
+        x = TensorDict(x=torch.full((2, 3), float(value)), batch_size=[2])
+        if kind == "nested":
+            return TensorDict(n=TensorDict(n=x)), lambda td: td["n", "n", "x"]
+        if kind == "lazy":
+            return lazy_stack(list(x.unbind(0))), lambda td: td["x"]
+        if kind == "nested_lazy":
+            td = TensorDict(n=lazy_stack(list(x.unbind(0))))
+            return td, lambda td: td["n", "x"]
+        if kind == "tensorclass":
+            td = TestLock._tensorclass()(x=x["x"], d=x, batch_size=[2])
+            return td, lambda td: td.get(("d", "x"))
+        if kind == "typed":
+            return TestLock._X4399.from_tensordict(x), lambda td: td["x"]
+        if kind == "typed_lazy":
+            x = lazy_stack(list(x.unbind(0)))
+            return TestLock._X4399.from_tensordict(x), lambda td: td["x"]
+        if kind == "packed":
+            td = TensorDict(p=Packed(x))
+            return torch.stack([td, td.clone()]), lambda td: td.get("p").rows["x"]
+        return x, lambda td: td["x"]
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {},
+            {"num_threads": 2},
+            {"num_threads": 2, "return_early": True},
+            {"atomic": True},
+        ],
+        ids=["", "threads", "return_early", "atomic"],
+    )
+    @pytest.mark.parametrize(
+        "kind",
+        [
+            "dense",
+            "nested",
+            "lazy",
+            "nested_lazy",
+            "tensorclass",
+            "typed",
+            "typed_lazy",
+            "packed",
+        ],
+    )
+    def test_lock_cache_memmap_twice(self, kind, kwargs, tmp_path):
+        # #4399: update_ after a second memmap_() wrote into the first folder:
+        # the lock caches kept the tensors that the second save had replaced
+        if kwargs.get("atomic") and sys.platform == "win32":
+            pytest.skip("atomic=True is not supported on Windows")
+        td, get = self._memmap_twice(kind, 0)
+        td.memmap_(tmp_path / "a")
+        td.update_(self._memmap_twice(kind, 1)[0])
+        td + 1, td.clone(), td.detach()
+        saved = td.memmap_(tmp_path / "b", copy_existing=True, **kwargs)
+        if "return_early" in kwargs:
+            td + 1, td.clone(), td.detach()
+            assert saved.result() is td
+        td.update_(self._memmap_twice(kind, 2)[0])
+        load = type(td).load_memmap if kind == "tensorclass" else TensorDict.load_memmap
+        assert (get(load(tmp_path / "a")) == 1).all()
+        assert (get(load(tmp_path / "b")) == 2).all()
+        for out in (td, td + 0, td.clone(), td.detach()):
+            assert (get(out) == 2).all()
+
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize("kind", ["nested", "nested_lazy"])
+    def test_lock_cache_first_memmap_of_locked(self, kind, nested, tmp_path):
+        # #4399: also the first save of a tensordict that lock_() locked, and
+        # the save of a nested one, whose lock parents cache its tensors
+        td, get = self._memmap_twice(kind, 0)
+        td.lock_()
+        td.update_(self._memmap_twice(kind, 1)[0])
+        td.detach()
+        (td["n"] if nested else td).memmap_(tmp_path)
+        td.update_(self._memmap_twice(kind, 2)[0])
+        loaded = TensorDict.load_memmap(tmp_path)
+        assert (get(TensorDict(n=loaded) if nested else loaded) == 2).all()
+        for out in (td, td + 0, td.clone(), td.detach()):
+            assert (get(out) == 2).all()
+
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    @pytest.mark.parametrize("source", ["saved", "relocked", "loaded"])
+    @pytest.mark.parametrize("kind", ["dense", "nested", "lazy", "typed", "typed_lazy"])
+    def test_lock_cache_memmap_again_without_folder(
+        self, kind, source, num_threads, tmp_path
+    ):
+        # #4399: a loop of update_ and memmap_() without a path keeps writing into
+        # the folder, also where memmap_() moves the tensors out of it (#4405)
+        td, get = self._memmap_twice(kind, 0)
+        td.memmap_(tmp_path)
+        if source == "relocked":
+            td.unlock_().lock_()
+        elif source == "loaded":
+            td = TensorDict.load_memmap(tmp_path).lock_()
+        for i in range(1, 4):
+            td.update_(self._memmap_twice(kind, i)[0])
+            assert (get(TensorDict.load_memmap(tmp_path)) == i).all()
+            td.memmap_(num_threads=num_threads)
+
+    def test_lock_cache_memmap_of_viewed(self, tmp_path):
+        # #4399: a view caches the tensors of its source, also where the source
+        # has cached nothing
+        td = TensorDict(x=torch.zeros(4, 2), batch_size=[4]).lock_()
+        view = td._get_sub_tensordict(slice(0, 2))
+        typed = self._X4399.from_tensordict(td)
+        for i in range(2):
+            view.detach(), typed.detach()
+            # as in a process that made no Packed: the check for one caches here
+            td._cache = None
+            td.memmap_(tmp_path / str(i), copy_existing=True)
+            td["x"].fill_(i + 1)
+            assert (view.detach()["x"] == i + 1).all()
+            assert (typed.detach()["x"] == i + 1).all()
 
     @staticmethod
     def _tensorclass():
