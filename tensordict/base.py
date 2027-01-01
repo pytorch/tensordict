@@ -3463,10 +3463,12 @@ def _may_hold(td: Any, tensor: Tensor) -> bool:
         if type(value) is Tensor:
             if value is tensor:
                 return True
-        # a memory-mapped tensor is never the mask, which is an exact Tensor. A
-        # write replaces the values of non-tensor data, never their memory
+        # a memory-mapped tensor or a parameter is never the mask, which is an
+        # exact Tensor. A write replaces the values of non-tensor data, never
+        # their memory
         elif (
-            not isinstance(value, MemoryMappedTensor)
+            type(value) is not nn.Parameter
+            and not isinstance(value, MemoryMappedTensor)
             and not _is_non_tensor(type(value))
             and _may_hold(value, tensor)
         ):
@@ -7870,6 +7872,9 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
 
         Processes that receive the tensordict, for example through
         :mod:`torch.multiprocessing`, then read and write the same tensors.
+        Keep a reference to the tensordict in this process while others use it.
+        Once it is freed, they can read or change the non-tensor values, such as
+        strings, of another tensordict.
         The lock forbids adding, removing or replacing entries, but in-place
         writes work (see :ref:`keys-locking`). On a tensordict whose device is
         CUDA, the call does nothing: CUDA tensors are shared already, and the
@@ -14078,9 +14083,11 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                 # the mask is checked; a subclass may override masked_fill_
                 item._masked_fill_(mask_expand, value)
             elif (
-                # perf: Tensor first. is_compiling() before the last check:
+                # perf: tensors first. is_compiling() before the last check:
                 # compiled code gets no new guard
-                type(item) is Tensor or is_compiling() or not _has_nothing_to_fill(item)
+                isinstance(item, Tensor)
+                or is_compiling()
+                or not _has_nothing_to_fill(item)
             ):
                 item.masked_fill_(mask_expand, value)
         return self
