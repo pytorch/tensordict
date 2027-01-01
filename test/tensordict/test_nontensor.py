@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import contextlib
 import ctypes
 import dataclasses
 import faulthandler
@@ -52,6 +53,7 @@ from tensordict import (
     UnbatchedTensor,
 )
 from tensordict.tensorclass import (
+    _update_shared_nontensor,
     MetaData,
     NonTensorData,
     NonTensorDataBase,
@@ -6288,17 +6290,16 @@ class TestNonTensorData:
         with pytest.raises((NotImplementedError, RuntimeError)):
             dst.load_state_dict(make(1.0, (3, 4), src_rows).state_dict())
 
-    @pytest.mark.parametrize("call", ["read", "update_", "share_memory_", "memmap"])
-    @pytest.mark.parametrize("value", [{"k": 1}, [1]], ids=["dict", "list"])
-    @pytest.mark.parametrize("error", [KeyboardInterrupt, TimeoutError])
-    def test_shared_dict_after_interrupted_request(self, tmp_path, call, value, error):
-        # An exception, such as one of Ctrl-C, that came while a shared dict or list
-        # was read or written left the answer unread. Each later read in the thread
-        # then returned the value of the one before it
+    @staticmethod
+    @contextlib.contextmanager
+    def _next_request_interrupted(td, error):
+        # as if a signal handler raises while the thread waits for the answer
         class Interrupted:
             def __init__(self, connection):
                 self.connection, self.cut = connection, False
-                self.send, self.close = connection.send, connection.close
+
+            def __getattr__(self, name):
+                return getattr(self.connection, name)
 
             def recv(self):
                 if not self.cut:
@@ -6306,29 +6307,59 @@ class TestNonTensorData:
                     raise error("interrupted")
                 return self.connection.recv()
 
+        td["a"]  # opens the connection of this thread
+        local = td.get("a")._non_tensordict["data"]._tls.__dict__
+        local["connection"] = Interrupted(local["connection"])
+        try:
+            yield
+        finally:
+            # a failed test leaves no answer for the next one
+            if isinstance(local.get("connection"), Interrupted):
+                local.pop("connection").close()
+
+    @pytest.mark.parametrize("call", ["read", "update_", "share_memory_", "memmap"])
+    @pytest.mark.parametrize("value", [{"k": 1}, [1]], ids=["dict", "list"])
+    @pytest.mark.parametrize("error", [KeyboardInterrupt, TimeoutError])
+    def test_shared_dict_after_interrupted_request(self, tmp_path, call, value, error):
+        # An exception, such as one of Ctrl-C, that came while a shared dict or list
+        # was read or written left the answer unread. Each later read in the thread
+        # then returned the value of the one before it
         entries = {"a": value, "b": {"k": 2}, "c": [3]}
         td = TensorDict({k: NonTensorData(v) for k, v in entries.items()})
         td.share_memory_()
-        assert td["a"] == value  # opens the connection of this thread
-        local = td.get("a")._non_tensordict["data"]._tls
-        local.connection = Interrupted(local.connection)
-        new = NonTensorData(type(value)())
-        with pytest.raises(error, match="interrupted"):
-            if call == "read":
-                td["a"]
-            elif call == "update_":
-                td.update_({"a": new})
-            elif call == "share_memory_":
-                TensorDict(a=NonTensorData(value)).share_memory_()
-            else:
-                td.memmap(tmp_path)
-        assert td["b"] == entries["b"]
-        assert td["c"] == entries["c"]
-        if call != "update_":
-            assert td["a"] == value
-        td.update_({"b": NonTensorData({"k": 4})})
-        assert td["b"] == {"k": 4}
-        assert td["c"] == entries["c"]
+        with self._next_request_interrupted(td, error):
+            with pytest.raises(error, match="interrupted"):
+                if call == "read":
+                    td["a"]
+                elif call == "update_":
+                    td.update_({"a": NonTensorData(type(value)())})
+                elif call == "share_memory_":
+                    TensorDict(a=NonTensorData(value)).share_memory_()
+                else:
+                    td.memmap(tmp_path)
+            assert td["b"] == entries["b"]
+            assert td["c"] == entries["c"]
+            if call != "update_":
+                assert td["a"] == value
+            td.update_({"b": NonTensorData({"k": 4})})
+            assert td["b"] == {"k": 4}
+            assert td["c"] == entries["c"]
+
+    def test_shared_list_after_interrupted_slow_write(self):
+        # The process with the values still carries out a write that was cut short:
+        # it must not replace the value of a later write
+        class Slow:
+            def __reduce__(self):
+                return time.sleep, (1,)
+
+        td = TensorDict(a=NonTensorData([0])).share_memory_()
+        shared = td.get("a")._non_tensordict["data"]
+        with self._next_request_interrupted(td, KeyboardInterrupt):
+            with pytest.raises(KeyboardInterrupt, match="interrupted"):
+                _update_shared_nontensor(shared, [Slow()])
+            _update_shared_nontensor(shared, [1])
+            time.sleep(1.5)
+            assert td["a"] == [1]
 
     def test_shared_list_and_dict_read_in_one_request(self, monkeypatch):
         # #4384: one request for each item took 2 ms for 100 items, and another

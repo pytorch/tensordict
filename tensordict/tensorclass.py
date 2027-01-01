@@ -24,6 +24,7 @@ import operator
 import os
 import pickle
 import shutil
+import socket
 import sys
 import threading
 import warnings
@@ -10067,20 +10068,44 @@ def _filled_list(value, shape) -> list:
     return [_filled_list(value, shape[1:]) for _ in range(shape[0])]
 
 
+def _finish_cut_request(connection) -> None:
+    """Waits until the process with the shared values has carried out what it got on ``connection``, and closes it.
+
+    Otherwise, a write that was cut short could replace the value of a later one.
+    """
+    # a Windows pipe can't be closed in one direction only
+    if os.name != "nt":
+        try:
+            fd = connection.fileno()
+            with socket.socket(fileno=os.dup(fd)) as sender:
+                sender.shutdown(socket.SHUT_WR)
+            # the answer, and then the end, as no other request can come
+            while os.read(fd, 1 << 16):
+                pass
+        except OSError as err:
+            if err.errno is None:
+                # not one of the connection: a signal handler raised it
+                raise
+    connection.close()
+
+
 @contextlib.contextmanager
 def _whole_requests(proxy):
-    """Closes the connection to the process of ``proxy`` if an exception, such as a KeyboardInterrupt, cuts a request short.
+    """Keeps the requests to the process of ``proxy`` apart if an exception, such as a KeyboardInterrupt, cuts one short.
 
     multiprocessing keeps one connection per thread, for all shared dicts and
     lists. The answer to the request would still arrive there, and the next
-    request would take it for its own. Without a connection, it opens a new one.
+    request would take it for its own. So the next request gets a new connection.
     """
+    local = proxy._tls.__dict__
     try:
+        if "cut" in local:
+            _finish_cut_request(local["cut"])
+            del local["cut"]
         yield
     except BaseException:
-        connection = proxy._tls.__dict__.pop("connection", None)
-        if connection is not None:
-            connection.close()
+        if "connection" in local:
+            local["cut"] = local.pop("connection")
         raise
 
 
