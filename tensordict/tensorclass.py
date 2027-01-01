@@ -9555,7 +9555,9 @@ class NonTensorStack(LazyStackedTensorDict):
             # _memmap_ replaces the folder once the new rows are serialized. A link
             # or a read-only folder raises here, before any row changes.
             path = self._path_to_memmap
-            if path.exists() and (path.is_symlink() or not os.access(path, os.W_OK)):
+            if path.exists() and (
+                path.is_symlink() or not os.access(path, os.W_OK | os.X_OK)
+            ):
                 shutil.rmtree(path)
             memmap = True
         if is_tensorclass(input_dict_or_td):
