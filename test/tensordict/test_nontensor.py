@@ -2826,7 +2826,8 @@ class TestNonTensorData:
 
     @pytest.mark.parametrize("nested", ["tensordict", "tensorclass"])
     @pytest.mark.parametrize(
-        "write", ["nested_setitem", "setitem", "set_at_", "update_at_"]
+        "write",
+        ["nested_setitem", "setitem", "set_at_", "update_at_", "load_state_dict"],
     )
     def test_consolidated_nested_rows(self, nested, write):
         # #4375: one string per row, written into a nested entry that held one
@@ -2847,8 +2848,10 @@ class TestNonTensorData:
             td[:] = rows
         elif write == "set_at_":
             td.set_at_(("m", "n", "s"), rows["m", "n", "s"], slice(None))
-        else:
+        elif write == "update_at_":
             td.update_at_(rows, slice(None))
+        else:
+            td.load_state_dict(rows.state_dict())
         expected = rows["m", "n", "s"].tolist()
         assert td["m", "n", "s"].tolist() == expected
         assert not td.is_consolidated()

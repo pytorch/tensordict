@@ -759,6 +759,9 @@ def _load_non_tensor_stack(
         # its place, also in a locked tensordict, as set_at_ does.
         if td.is_locked:
             stack.lock_()
+        if not is_compiling():
+            # a lock parent can hold the consolidated record (#4375)
+            td._mark_consolidated_stale()
         td._set_str(key, stack, inplace=False, validated=False, ignore_lock=True)
 
 
