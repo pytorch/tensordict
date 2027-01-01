@@ -6313,6 +6313,20 @@ def _grad(self):
     return self._from_tensordict(self._tensordict.grad, dict(self._non_tensordict))
 
 
+class _SharedState(dict):
+    """What ``state_dict`` stores for a shared non-tensor entry: a file or a deep copy of it holds the value (#4421)."""
+
+    __copy__ = dict.copy
+
+    def __deepcopy__(self, memo):
+        return {k: deepcopy(_read_shared_value(v, v), memo) for k, v in self.items()}
+
+    def __reduce__(self):
+        # an OrderedDict, which torch.load(weights_only=True) takes
+        items = ((k, _read_shared_value(v, v)) for k, v in self.items())
+        return collections.OrderedDict, (), None, None, items
+
+
 def _state_dict(
     self, destination=None, prefix="", keep_vars=False, flatten=True
 ) -> dict[str, Any]:
@@ -6352,6 +6366,12 @@ def _state_dict(
     non_tensor = dict(_non_tensordict)
     if not type(self)._is_non_tensor:
         non_tensor.update(dict.fromkeys(_none_fields(self)))
+    elif not is_dynamo_compiling() and (td._is_shared or td._is_memmap):
+        data = non_tensor.get("data")
+        # a MetaData[T] can hold such an object of the user as its value
+        data_type = getattr(type(self), "_data_type", ())
+        if isinstance(data, _SHARED_VALUE_TYPES) and not isinstance(data, data_type):
+            non_tensor = _SharedState(non_tensor)
     non_tensor_stacks = {}
     dotted = False
     for key, item in td.items():
@@ -10140,6 +10160,24 @@ def _from_shared_nontensor(nontensor):
     if isinstance(nontensor, multiprocessing.managers.DictProxy):
         return nontensor.copy()
     return nontensor
+
+
+def _read_shared_value(nontensor, default):
+    """The value of ``nontensor``, or ``default`` if it can't be read, such as when its process has ended."""
+    try:
+        if not isinstance(nontensor, _SHARED_SCALAR_TYPES):
+            return _from_shared_nontensor(nontensor)
+        # A killed process can hold the lock for ever. A plain Lock is taken once
+        if not nontensor.get_lock().acquire(timeout=1):
+            return default
+        try:
+            value = nontensor.get_obj().value
+        finally:
+            nontensor.get_lock().release()
+        is_str = isinstance(nontensor, multiprocessing.sharedctypes.SynchronizedString)
+        return value.decode("utf-8") if is_str else value
+    except Exception:
+        return default
 
 
 def _pickles_shared_value(nontensor) -> bool:
