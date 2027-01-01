@@ -4123,11 +4123,13 @@ class TestNonTensorData:
             assert loaded.tolist() == ["a", "a"]
 
         with mp.Manager() as manager:
-            check(make(manager.dict(k=1), manager.list([1])), tmp_path / "user")
+            rows = [manager.dict(k=1), manager.list([1])]
+            check(make(*rows), tmp_path / "user")
             loaded = TensorDict.load_memmap(tmp_path / "user", allow_pickle=True)
-            rows = loaded.get("proxies").tolist()
-            assert all(isinstance(row, BaseProxy) for row in rows)
-            assert [rows[0].copy(), rows[1][:]] == [{"k": 1}, [1]]
+            saved = loaded.get("proxies").tolist()
+            assert list(map(type, saved)) == list(map(type, rows))
+            rows[0]["k"] = 2
+            assert saved[0]["k"] == 2
 
         tc = sys.modules["tensordict.tensorclass"]
         with mp.Manager() as manager:
