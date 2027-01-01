@@ -2305,6 +2305,11 @@ class _Serialization:
         into its leaves in place, but you cannot add, remove or replace an
         entry. Once it is unlocked, :meth:`~.is_memmap` returns ``False``.
 
+        Two tensordicts can share a string or another non-tensor entry, as
+        after ``other = td.select("name")``. If both are saved in place, a
+        later write to it reaches only the directory of the second save,
+        without an error. Use ``td.select("name").clone()`` to avoid this.
+
         An entry named ``"shape"``, ``"device"`` or ``"_type"``, at any depth,
         is not restored by :meth:`~.load_memmap`, and writing it to a
         directory warns (see :meth:`~.memmap`).
