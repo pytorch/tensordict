@@ -2486,9 +2486,9 @@ class _Serialization:
                         "Cannot build a memmap TensorDict in-place. Use memmap "
                         "or memmap_like instead."
                     )
-            if prefix is None and self._is_memmap:
-                # No leaf is replaced, but for a lazy stack or a wrapper that
-                # leaves its folder (#4405): the caches still hold the files
+            if prefix is None:
+                # The leaves can leave their folder (#4405), and the caches
+                # still hold its files: keep the writes that reach them
                 nodes = []
         if num_threads > 1:
             executor = _get_shared_executor(num_threads)

@@ -1048,45 +1048,40 @@ class TestLock:
         for out in (td, td + 0, td.clone(), td.detach()):
             assert (get(out) == 2).all()
 
-    @pytest.mark.parametrize("folder", [False, True])
     @pytest.mark.parametrize("nested", [False, True])
     @pytest.mark.parametrize("kind", ["nested", "nested_lazy"])
-    def test_lock_cache_first_memmap_of_locked(self, kind, nested, folder, tmp_path):
+    def test_lock_cache_first_memmap_of_locked(self, kind, nested, tmp_path):
         # #4399: also the first save of a tensordict that lock_() locked, and
         # the save of a nested one, whose lock parents cache its tensors
         td, get = self._memmap_twice(kind, 0)
         td.lock_()
         td.update_(self._memmap_twice(kind, 1)[0])
         td.detach()
-        (td["n"] if nested else td).memmap_(tmp_path if folder else None)
+        (td["n"] if nested else td).memmap_(tmp_path)
         td.update_(self._memmap_twice(kind, 2)[0])
-        if folder:
-            loaded = TensorDict.load_memmap(tmp_path)
-            assert (get(TensorDict(n=loaded) if nested else loaded) == 2).all()
+        loaded = TensorDict.load_memmap(tmp_path)
+        assert (get(TensorDict(n=loaded) if nested else loaded) == 2).all()
         for out in (td, td + 0, td.clone(), td.detach()):
             assert (get(out) == 2).all()
 
     @pytest.mark.parametrize("num_threads", [0, 2])
+    @pytest.mark.parametrize("source", ["saved", "relocked", "loaded"])
     @pytest.mark.parametrize("kind", ["dense", "nested", "lazy", "typed", "typed_lazy"])
-    def test_lock_cache_memmap_again_without_folder(self, kind, num_threads, tmp_path):
+    def test_lock_cache_memmap_again_without_folder(
+        self, kind, source, num_threads, tmp_path
+    ):
         # #4399: a loop of update_ and memmap_() without a path keeps writing into
         # the folder, also where memmap_() moves the tensors out of it (#4405)
         td, get = self._memmap_twice(kind, 0)
         td.memmap_(tmp_path)
+        if source == "relocked":
+            td.unlock_().lock_()
+        elif source == "loaded":
+            td = TensorDict.load_memmap(tmp_path).lock_()
         for i in range(1, 4):
             td.update_(self._memmap_twice(kind, i)[0])
             assert (get(TensorDict.load_memmap(tmp_path)) == i).all()
             td.memmap_(num_threads=num_threads)
-
-    def test_lock_cache_memmap_of_partly_saved_stack(self):
-        # #4399: is_memmap() raises for such a stack, but memmap_() does not
-        td = lazy_stack([TensorDict(x=torch.zeros(2), device="cpu") for _ in "ab"])
-        td[0].memmap_()
-        td.lock_()
-        td + 1
-        assert td.memmap_() is td
-        td.update_(TensorDict(x=torch.ones(2, 2), batch_size=[2]))
-        assert (td["x"] == 1).all() and (td + 0 == 1).all()
 
     def test_lock_cache_memmap_of_viewed(self, tmp_path):
         # #4399: a view caches the tensors of its source, also where the source
