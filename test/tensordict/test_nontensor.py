@@ -3906,6 +3906,69 @@ class TestNonTensorData:
         assert s.tolist() == ["a", "b"]
         assert TensorDict.load_memmap(tmp_path).get("s").tolist() == ["a", "b"]
 
+    @pytest.mark.parametrize(
+        "write,fail",
+        [
+            ("update_", "unpicklable"),
+            ("update_", "rows_with_batch_dim"),
+            ("update_inplace", "unpicklable"),
+            ("update_inplace", "rows_with_batch_dim"),
+            ("set_", "unpicklable"),
+            ("set_", "rows_with_batch_dim"),
+            ("load_state_dict", "unpicklable"),
+        ],
+    )
+    def test_memmap_stack_failed_write_keeps_files(self, tmp_path, write, fail):
+        # #4398: a write that raised deleted the saved rows from the folder
+        def make(*rows):
+            return TensorDict(s=NonTensorStack(*rows), batch_size=[3])
+
+        def files():
+            return {file.name: file.read_bytes() for file in (tmp_path / "s").iterdir()}
+
+        td = make("a", "b", "c").memmap_(tmp_path)
+        (tmp_path / "s" / "stale.txt").write_bytes(b"not part of the entry")
+        before = files()
+        if fail == "unpicklable":
+            source = make("d", threading.Lock(), "f")
+        else:
+            source = make(*[NonTensorStack("d", "e")] * 3)
+        with pytest.raises((TypeError, ValueError)):
+            if write == "update_":
+                td.get("s").update_(source.get("s"))
+            elif write == "update_inplace":
+                td.update(source, inplace=True)
+            elif write == "set_":
+                td.set_("s", source.get("s"))
+            else:
+                td.load_state_dict(source.state_dict())
+        assert files() == before
+        assert TensorDict.load_memmap(tmp_path).get("s").tolist() == ["a", "b", "c"]
+        # a write that works still replaces the whole folder
+        td.get("s").update_(NonTensorStack("g", "h", "i"))
+        assert files().keys() == {"meta.json"}
+        assert TensorDict.load_memmap(tmp_path).get("s").tolist() == ["g", "h", "i"]
+
+    @pytest.mark.skipif(os.name == "nt", reason="needs links and POSIX permissions")
+    @pytest.mark.parametrize("folder", ["symlink", "read_only"])
+    def test_memmap_stack_update__folder_not_deletable(self, tmp_path, folder):
+        # #4398: a folder that can't be replaced raises before the rows change
+        s = NonTensorStack("a", "b").memmap_(tmp_path / "s")
+        if folder == "symlink":
+            (tmp_path / "s").rename(tmp_path / "target")
+            (tmp_path / "s").symlink_to(tmp_path / "target")
+        else:
+            (tmp_path / "s").chmod(0o500)
+        try:
+            if os.access(tmp_path / "s", os.W_OK) and folder == "read_only":
+                pytest.skip("root can write to a read-only folder")
+            with pytest.raises(OSError):
+                s.update_(NonTensorStack("c", "d"))
+        finally:
+            (tmp_path / "s").chmod(0o700)
+        assert s.tolist() == ["a", "b"]
+        assert TensorDict.load_memmap(tmp_path / "s").tolist() == ["a", "b"]
+
     def test_update__stack_row_count_unchanged_cases(self):
         # #3531: the cases next to the row-count check keep their behaviour
         s = NonTensorStack("a", "b")
