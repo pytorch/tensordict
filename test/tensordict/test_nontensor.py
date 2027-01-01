@@ -29,7 +29,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from copy import copy as shallow_copy, deepcopy
 from dataclasses import dataclass
-from multiprocessing.managers import BaseProxy, SyncManager
+from multiprocessing.managers import BaseProxy, RemoteError, SyncManager
 from multiprocessing.reduction import ForkingPickler
 from multiprocessing.sharedctypes import SynchronizedBase
 from types import SimpleNamespace
@@ -4537,6 +4537,126 @@ class TestNonTensorData:
         td.get("s").update_(NonTensorStack("g", "h", "i"))
         assert files().keys() == {"meta.json"}
         assert TensorDict.load_memmap(tmp_path).get("s").tolist() == ["g", "h", "i"]
+
+    @pytest.mark.parametrize(
+        "rows",
+        [
+            ("new", "text"),
+            (1, 0.5),
+            ({"id": 0}, {"id": [1]}),
+            ([1, 2], ["a"]),
+            ("new", {1: 2}),
+            (["a", "b"], {3}),
+        ],
+        ids=["str", "number", "dict", "list", "str_and_dict", "list_and_set"],
+    )
+    @pytest.mark.parametrize("kind", ["rows", "nested_stack", "rows_with_batch_dim"])
+    @pytest.mark.parametrize("method", ["memmap", "memmap_"])
+    def test_memmap_stack_shared_unlocked(self, tmp_path, rows, kind, method):
+        # #4422: after unlock_(), the save raised for a string or a number per row,
+        # and wrote a dict or a list as the address of the process that holds it
+        def make(*rows):
+            batch_size = [3] if kind == "rows_with_batch_dim" else []
+            rows = [NonTensorData(row, batch_size=batch_size) for row in rows]
+            if kind == "nested_stack":
+                rows = [NonTensorStack(*rows), NonTensorStack(*rows[::-1])]
+            return TensorDict(s=NonTensorStack(*rows), batch_size=[2])
+
+        make("old", "older").memmap(tmp_path)
+        expected = make(*rows).get("s").tolist()
+        td = make(*rows).share_memory_()
+        td.unlock_()
+        getattr(td, method)(tmp_path)
+        loaded = TensorDict.load_memmap(tmp_path, allow_pickle=True)
+        # a shared dict or list does not equal its value
+        assert loaded.get("s").tolist() == expected
+
+    def test_memmap_stack_shared_unlocked_lock_held(self, tmp_path):
+        # #4422: a process that was killed can hold the lock of a row forever. The
+        # save waits at most a second in all, and raises, because the value can be
+        # half written
+        row = TensorDict(s="a").share_memory_()
+        row.unlock_()
+        td = TensorDict(s=NonTensorStack(*[row.get("s")] * 100), batch_size=[100])
+        errors = []
+
+        def save():
+            try:
+                td.memmap(tmp_path)
+            except RuntimeError as err:
+                errors.append(str(err))
+
+        with row.get("s")._non_tensordict["data"].get_lock():
+            writer = threading.Thread(target=save, daemon=True)
+            writer.start()
+            writer.join(60)
+            assert not writer.is_alive()
+        assert len(errors) == 1
+        assert "should only be shared between processes" in errors[0]
+        td.memmap(tmp_path)
+        assert TensorDict.load_memmap(tmp_path).get("s").tolist() == ["a"] * 100
+
+    @pytest.mark.parametrize("error", [TimeoutError, RuntimeError])
+    def test_shared_value_read_interrupted(self, tmp_path, monkeypatch, error):
+        # #4422: an exception that a signal handler raises while the process with
+        # the values answers ends the save, and is not taken for an unreadable value
+        def read(nontensor):
+            raise error("from a signal handler")
+
+        td = TensorDict(s=NonTensorStack({"a": 1}, {"a": 2}), batch_size=[2])
+        td.share_memory_()
+        one = TensorDict(s=NonTensorData({"a": 1})).share_memory_()
+        state_dict = one.state_dict()
+        td.unlock_()
+        tc = sys.modules["tensordict.tensorclass"]
+        monkeypatch.setattr(tc, "_from_shared_nontensor", read)
+        with pytest.raises(error, match="from a signal handler"):
+            td.memmap(tmp_path)
+        with pytest.raises(error, match="from a signal handler"):
+            torch.save(state_dict, io.BytesIO())
+
+    def test_memmap_stack_shared_unlocked_beside_proxies(self, tmp_path, monkeypatch):
+        # #4422: the save leaves alone the dicts that the user shares, and those
+        # whose process has ended or dropped them. It still raises for a string
+        # next to such a dict
+        def make(*rows):
+            string = NonTensorData("a").share_memory_()
+            string.unlock_()
+            td = TensorDict(s=NonTensorStack(string, string), batch_size=[2])
+            td["proxies"] = NonTensorStack(*map(NonTensorData, rows))
+            td["both"] = NonTensorStack(string, NonTensorData(rows[0]))
+            return td
+
+        def check(td, path):
+            with pytest.raises(RuntimeError, match="SynchronizedString"):
+                td.memmap(path)
+            del td["both"]
+            td.memmap(path)
+            loaded = TensorDict.load_memmap(path / "s")
+            assert loaded.tolist() == ["a", "a"]
+
+        with mp.Manager() as manager:
+            rows = [manager.dict(k=1), manager.list([1])]
+            check(make(*rows), tmp_path / "user")
+            loaded = TensorDict.load_memmap(tmp_path / "user", allow_pickle=True)
+            saved = loaded.get("proxies").tolist()
+            assert list(map(type, saved)) == list(map(type, rows))
+            rows[0]["k"] = 2
+            assert saved[0]["k"] == 2
+
+        tc = sys.modules["tensordict.tensorclass"]
+        with mp.Manager() as manager:
+            monkeypatch.setattr(tc, "_MP_MANAGER", manager)
+            ended = NonTensorData({"k": 1}).share_memory_()
+            ended.unlock_()
+            dropped = NonTensorData({"k": 1}).share_memory_()
+            dropped.unlock_()
+            # what a worker holds once the process that shared the dict drops it
+            dropped.data._close()
+            with pytest.raises(RemoteError):
+                dropped.data.copy()
+            check(make(dropped.data, dropped.data), tmp_path / "dropped")
+        check(make(ended.data, ended.data), tmp_path / "ended")
 
     @pytest.mark.skipif(os.name == "nt", reason="needs links and POSIX permissions")
     @pytest.mark.parametrize("folder", ["symlink", 0o500, 0o300, 0o600])
