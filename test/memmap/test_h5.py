@@ -4145,9 +4145,8 @@ class TestH5Serialization:
     def test_copy_of_unreadable_file_follows_mode(self, tmp_path, mode, content, op):
         # #3606: pins what a copy does with a file that "r+" cannot open. The
         # mode of the original decides, as it did before the copy tried "r+":
-        # "w" replaces the file, and "w-" and "x" refuse it. With
-        # "other_batch_size", "r+" opens the file and the copy then refuses
-        # its arrays: the file must be closed again before "w" replaces it.
+        # "w-" and "x" refuse the file. "w" raises the error of "r+" and
+        # leaves the file as it was (#4444).
         path = tmp_path / "s.h5"
         h5td = PersistentTensorDict(filename=path, mode=mode, batch_size=[3])
         h5td["a"] = torch.arange(3.0)
@@ -4166,14 +4165,11 @@ class TestH5Serialization:
             return h5td.copy() if op == "copy" else pickle.loads(payload)
 
         if mode == "w":
-            out = reopen()
-            assert out.mode == mode
-            assert not list(out.keys())
-            out["d"] = torch.zeros(3)
-            out.close()
-            stored = PersistentTensorDict(filename=path, mode="r", batch_size=[3])
-            assert list(stored.keys()) == ["d"]
-            stored.close()
+            before = path.read_bytes()
+            error = ValueError if content == "other_batch_size" else OSError
+            with pytest.raises(error):
+                reopen()
+            assert path.read_bytes() == before
         else:
             with pytest.raises(FileExistsError) as excinfo:
                 reopen()

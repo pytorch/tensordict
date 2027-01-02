@@ -4586,8 +4586,9 @@ class TestZarrSerialization:
     def test_copy_of_unreadable_store_follows_mode(self, tmp_path, mode):
         # #3606: pins what a copy does with a store that "r+" cannot open as a
         # group, here one whose path now holds an array. The mode of the
-        # original decides, as it did before the copy tried "r+": "w" replaces
-        # the store, and "w-" and "x" refuse it.
+        # original decides, as it did before the copy tried "r+": "w-" and "x"
+        # refuse the store. "w" raises the error of "r+" and leaves the store
+        # as it was (#4444).
         pytest.importorskip("zarr", minversion="3")
         import zarr
 
@@ -4598,14 +4599,10 @@ class TestZarrSerialization:
         ztd["a"] = torch.arange(3.0)
         zarr.open_array(path, mode="w", shape=(3,), dtype="f4")
         if mode == "w":
-            out = ztd.copy()
-            assert out.mode == mode
-            assert not list(out.keys())
-            out["d"] = torch.zeros(3)
-            stored = PersistentTensorDict(
-                filename=path, mode="r", backend="zarr", batch_size=[3]
-            )
-            assert list(stored.keys()) == ["d"]
+            # zarr 3.1 raises an AssertionError, and later a ValueError
+            with pytest.raises((ValueError, AssertionError)):
+                ztd.copy()
+            assert zarr.open_array(path, mode="r").shape == (3,)
         else:
             with pytest.raises(FileExistsError) as excinfo:
                 ztd.copy()
