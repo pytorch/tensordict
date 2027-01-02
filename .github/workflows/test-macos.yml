@@ -82,12 +82,4 @@ jobs:
         ## setup_env.sh
         bash .github/unittest/linux/scripts/setup_env.sh
         bash .github/unittest/linux/scripts/install.sh
-        # temporary, not to be merged
-        eval "$(./conda/bin/conda shell.bash hook)"
-        conda activate ./env
-        python .github/unittest/cut_request_probe.py
-        for round in 1 2; do
-          for i in 1 2 3 4 5 6 7 8; do python .github/unittest/cut_request_probe.py > "$TMPDIR/probe$i" 2>&1 & done
-          wait
-          cat "$TMPDIR"/probe*
-        done
+        bash .github/unittest/linux/scripts/run_test.sh
