@@ -766,9 +766,7 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
         raw = await self._client.hgetall(self._meta_key(key_path))
         return _decode_meta(raw)
 
-    async def _aget_batch_tensors(
-        self, key_paths: list[str]
-    ) -> dict[str, torch.Tensor]:
+    async def _aget_batch_tensors(self, key_paths: list[str]) -> dict[str, Any]:
         """Batch-fetch multiple tensors using a Redis pipeline.
 
         Metadata is looked up from ``_meta_cache`` when available; only
@@ -803,7 +801,7 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
         for kp, raw_meta in zip(uncached_kps, meta_list):
             uncached_meta[kp] = _decode_meta(raw_meta)
 
-        result: dict[str, torch.Tensor] = {}
+        result: dict[str, Any] = {}
         for kp, data in zip(key_paths, data_list):
             if data is None:
                 continue
@@ -813,7 +811,16 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
             else:
                 meta = uncached_meta[kp]
                 if meta.get("is_non_tensor") == "1":
-                    result[kp] = self._deserialize_non_tensor(data, meta)
+                    from tensordict.tensorclass import NonTensorData, NonTensorStack
+
+                    # Preserve the stored entry type when the dense constructor
+                    # would infer a tensor or nested collection from its payload.
+                    value = self._deserialize_non_tensor(data, meta)
+                    if not isinstance(value, NonTensorStack):
+                        value = NonTensorData(
+                            value, batch_size=self.batch_size, device=self.device
+                        )
+                    result[kp] = value
                     continue
                 shape = json.loads(meta["shape"])
                 dtype = _str_to_dtype(meta["dtype"])
