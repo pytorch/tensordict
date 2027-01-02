@@ -3488,6 +3488,10 @@ class _Conversion:
         names of nested tensordicts: see its note. Requires ``zarr>=3.1.1``.
         See :ref:`saving`.
 
+        A tensordict that reads from the store at ``filename`` is read into
+        memory first, so it must fit there. If such a save is interrupted, the
+        data that it has not written yet is lost.
+
         For a lazy stack, only the keys that :meth:`~.keys` lists, the keys
         that every stacked tensordict has, are written: the other keys are
         dropped without a warning, as by :meth:`~.to_tensordict`.

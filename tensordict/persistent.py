@@ -52,6 +52,7 @@ from tensordict.base import (
     _refuse_packed,
     _register_tensor_class,
     _unwrap,
+    _unwrap_params,
     BEST_ATTEMPT_INPLACE,
     is_tensor_collection,
     T,
@@ -546,6 +547,48 @@ def _reopen(open_with, mode, filename):
             # something is there
             return open_with("r+")
     return open_with(mode)
+
+
+def _zarr_place(store) -> tuple[str, ...]:
+    """The folder or the dict of ``store``, in parts. Two stores with data in common agree in the parts that both have."""
+    from zarr.storage import LocalStore, StorePath, WrapperStore
+
+    path = ""
+    if isinstance(store, StorePath):
+        store, path = store.store, store.path
+    while isinstance(store, WrapperStore):
+        store = store._store
+    store = getattr(store, "_store_dict", store)  # of a MemoryStore
+    if isinstance(store, dict):
+        return Path(str(id(store)), path).parts
+    # a zip file, and a store that fsspec opens, have a path
+    name = "root" if isinstance(store, LocalStore) else "path"
+    scheme, _, root = str(getattr(store, name, store)).rpartition("://")
+    scheme = getattr(getattr(store, "fs", None), "protocol", scheme)
+    if scheme not in ("", "file", "local", ("file", "local")):
+        # a remote store: a relative path, which no local folder has
+        return Path("remote", root.strip("/"), path).parts
+    return Path(os.path.realpath(Path(root, path))).parts
+
+
+def _changes_source(td, filename) -> bool:
+    """Whether a save to the zarr store ``filename`` deletes, or adds to, what it still has to read from ``td`` (#4446)."""
+    from zarr.core.sync import sync
+    from zarr.storage import StorePath
+
+    target, source = _zarr_place(filename), _zarr_place(td.file.store_path)
+    if target[: len(source)] != source[: len(target)]:
+        return False
+    below = target[len(source) :]
+    if below:
+        if td.file.metadata.consolidated_metadata is None:
+            # td lists what stands in the store now, so also a new group in one
+            # of its own: the save would copy it into itself, without end
+            if isinstance(filename, StorePath):
+                return True  # zarr also makes the groups above it
+            below = below[:-1]
+        return "/".join(below) in td.file
+    return not sync(td.file.store_path.is_empty())  # deleted before
 
 
 def _cached_nested(nested):
@@ -2496,7 +2539,9 @@ class PersistentTensorDict(
         """Writes a dict or a tensordict to a new HDF5 file or Zarr store and returns it opened.
 
         The file is created, or truncated if it exists, and the result is open
-        for reading and writing.
+        for reading and writing. An input that reads from the zarr store at
+        ``filename`` is read into memory first, so it must fit there. If such a
+        save is interrupted, the data that it has not written yet is lost.
 
         Args:
             input_dict (dict or TensorDictBase): the data to write.
@@ -2597,7 +2642,7 @@ class PersistentTensorDict(
         metadata = None
         if _has_batch_size:
             metadata = _attrs_metadata(batch_size, _source_names(input_dict, names))
-        source = input_dict
+        source = values = input_dict
         if not is_tensor_collection(source):
             source = TensorDict(source, batch_size=batch_size)
         opener = backend_cls(locking=cls.LOCKING)
@@ -2605,6 +2650,12 @@ class PersistentTensorDict(
             # raises before an existing file is emptied (#4090)
             for key in _nul_keys(source):
                 opener.path(key, new=True)
+        if (
+            backend == "zarr"
+            and _td_base._FILES_OPENED
+            and any(_changes_source(td, filename) for td in _zarr_files_in(source))
+        ):
+            source = values = source.to_tensordict()
         file = opener.open_new_file(filename, metadata)
 
         # let's make a tensordict first
@@ -2642,7 +2693,7 @@ class PersistentTensorDict(
         out._backend.finalize(out.file)
         # checked once the file is written, so that a call that fails in the
         # storage library keeps its error
-        collision = _path_collision(input_dict, backend)
+        collision = _path_collision(values, backend)
         if collision is not None:
             out.close()
             raise ValueError(collision)
@@ -4267,6 +4318,8 @@ class PersistentTensorDict(
                     "with a new PersistentTensorDict instance."
                 )
                 newfile = self._backend.new_temp_filename()
+            if self.backend == "zarr" and _changes_source(self, newfile):
+                return self._clone(newfile={})._clone(newfile=newfile)
             f_dest = self._backend.open_new_file(newfile)
             f_src = self.file
             # is_leaf=_is_leaf_nontensor ensures non-tensor entries are copied too
@@ -4472,6 +4525,32 @@ def _nul_keys(td: TensorDictBase) -> list[tuple[str, ...]]:
     # h5 and zarr in a local folder can't hold such a key; other stores raise
     # at the write
     return []
+
+
+def _zarr_files_in(td: TensorDictBase) -> list[PersistentTensorDict]:
+    """The zarr tensordicts that ``td`` is, is a view of, or holds, each once. No file is read."""
+    files, todo = {}, [td]
+    while todo:
+        td = todo.pop()
+        if type(td) is not TensorDict:
+            td = _unwrap_params(td)
+        if isinstance(td, TensorDict):
+            held = td._tensordict.values()
+        elif isinstance(td, PersistentTensorDict):
+            if td.backend == "zarr":
+                files[id(td)] = td
+            continue
+        else:  # a lazy stack or a view
+            held = getattr(td, "tensordicts", None) or [getattr(td, "_source", None)]
+        for value in held:
+            cls = type(value)
+            # the tests of the class only save time
+            if cls is not Tensor and (
+                cls is TensorDict
+                or (is_tensor_collection(value) and not _pass_through(value))
+            ):
+                todo.append(value)
+    return list(files.values())
 
 
 def _leaf_keys(value, prefix=()):
