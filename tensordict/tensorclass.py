@@ -9780,13 +9780,8 @@ class NonTensorStack(LazyStackedTensorDict):
             _BREAK_ON_MEMMAP.value = True
 
     def _stack_rows(self, index: IndexType, rows: list) -> NonTensorStack:
-        """The stack that ``self[index] = rows`` writes, with one element per item.
-
-        If ``rows`` are lists that fit the batch dims of ``self[index]``, each
-        element is an item of a row. Any other list in ``rows`` is a value.
-        """
+        """The stack that ``self[index] = rows`` writes: nested if ``rows`` fit its shape, else one value per item."""
         cls = type(index)
-        # the batch dims of self[index]
         ndim = self.batch_dims - (cls is int)
         if ndim > 1 and (cls is int or cls is slice):
             shape = self.batch_size[-ndim:]
@@ -9933,7 +9928,8 @@ def _fits_shape(rows, shape: Sequence[int]) -> bool:
     return (
         isinstance(rows, list)
         and len(rows) == shape[0]
-        and all(_fits_shape(row, shape[1:]) for row in rows)
+        # names[0] = names puts the list into itself
+        and all(row is not rows and _fits_shape(row, shape[1:]) for row in rows)
     )
 
 

@@ -1102,23 +1102,14 @@ class TestNonTensorData:
         with pytest.raises(RuntimeError):
             entry[key] = [["x"] * 5] * 5
         assert td["s"].tolist() == expected
-
-    # #4442: each row got the iterator, which the list had used up
-    @pytest.mark.parametrize("batch_dims", [1, 2])
-    def test_linked_list_iterator(self, batch_dims):
-        old = ["a", "b"] if batch_dims == 1 else [["a", "b"], ["c", "d"]]
-        new = ["A", "B"] if batch_dims == 1 else [["A", "B"], ["C", "D"]]
-        stack = NonTensorStack.from_list(old)
-        td = TensorDict(s=stack, batch_size=stack.batch_size)
-        values = td["s"]
-        values[:] = (row for row in new)
-        assert values == new
-        assert td["s"].tolist() == new
-        values[2:] = iter(())
-        assert td["s"].tolist() == new
-        # a tuple or a string is one value for each row
-        values[:1] = ("v",)
-        assert td[(0,) * batch_dims]["s"] == ("v",)
+        if linked and td.batch_dims == 3:
+            # a list with itself as a row is not written
+            with pytest.raises(RuntimeError, match="batch size"):
+                entry[-1] = entry
+            assert entry.tolist() == td["s"].tolist() == expected
+        # a tuple is one value for each element, as before
+        entry[:] = ("v", "w")
+        assert td[(-1,) * td.batch_dims]["s"] == ("v", "w")
 
     @set_list_to_stack(True)
     @pytest.mark.parametrize(

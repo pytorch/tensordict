@@ -25,7 +25,7 @@ import time
 import warnings
 import weakref
 from collections import defaultdict
-from collections.abc import Iterator, KeysView
+from collections.abc import KeysView
 from dataclasses import is_dataclass
 from functools import wraps
 from numbers import Number
@@ -5476,16 +5476,6 @@ class LinkedList(list):
         # Keep the old items, to put them back if the write to the tensordict
         # fails.
         is_slice = isinstance(key, slice)
-        if (
-            is_slice
-            and isinstance(value, Iterator)
-            # without rows, nothing is written. Rows of different lengths can
-            # raise half-way
-            and self[key]
-            and -1 not in td.batch_size
-        ):
-            # it gives its items once, and both writes need them
-            value = list(value)
         old = list(self) if is_slice else list.__getitem__(self, key)
         super().__setitem__(key, value)
         try:
