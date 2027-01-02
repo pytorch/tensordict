@@ -556,12 +556,13 @@ def _zarr_place(store, *, emptied: bool = False) -> tuple | None:
         return None
     if isinstance(store, (str, Path)):
         url = urlsplit(str(store))
-        drive = Path(store).drive[:1].lower()
         if url.netloc or url.query or url.fragment:
-            return None
-        if url.scheme not in ("", "file", drive):
-            return None
-        store = LocalStore(url.path if url.scheme == "file" else store)
+            return None  # zarr releases read such a name differently
+        if str(store).startswith("file://"):
+            store = url.path
+        elif url.scheme not in ("", Path(store).drive[:1].lower()):
+            return None  # another URL
+        store = LocalStore(store)
     elif isinstance(store, dict):
         store = MemoryStore(store)
     path = ""
