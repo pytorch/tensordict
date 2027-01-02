@@ -83,6 +83,7 @@ from tensordict.store._utils import (  # noqa: F401
     _is_scattered_index,
     _LUA_ALLOCATE,
     _LUA_GETRANGES,
+    _LUA_SET_JSON_ARRAYS,
     _LUA_SETRANGES,
     _non_tensor_positions,
     _non_tensor_write_positions,
@@ -582,72 +583,38 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
         if self._keys_cache[0] is not None:
             self._keys_cache[0].add(key_path)
 
-    async def _aset_non_tensor_at(
-        self,
-        key_path: str,
-        value: Any,
-        idx: int | slice | torch.Tensor | list | range,
-    ):
-        """Read-modify-write a single element of a batched non-tensor key.
-
-        On the first per-element write the storage format is promoted from a
-        single-blob (``json`` / ``pickle``) to a ``json_array`` of length
-        ``batch_size[0]``, enabling future per-element reads and writes.
-        """
-        pipe = self._client.pipeline()
-        pipe.get(self._data_key(key_path))
-        pipe.hgetall(self._meta_key(key_path))
-        data, raw_meta = await pipe.execute()
-
-        meta = _decode_meta(raw_meta) if raw_meta else {}
-        batch_dim = self._batch_size[0] if self._batch_size else 1
-
-        if data is not None and meta.get("encoding") == "json_array":
-            text = data.decode() if isinstance(data, bytes) else data
-            array = json.loads(text)
-        elif data is not None:
-            # Promote single-blob → json_array by broadcasting
-            blob_val = self._deserialize_non_tensor(data, meta)
-            array = [blob_val] * batch_dim
-        else:
-            # Key doesn't exist yet — create one filled with None
-            array = [None] * batch_dim
-
-        positions = _non_tensor_write_positions(idx, len(array))
-        if isinstance(positions, int):
-            array[positions] = value
-        else:
-            if not isinstance(value, (list, tuple)):
-                value = [value] * len(positions)
-            for i, v in zip(positions, value):
-                array[i] = v
-
-        serialized = json.dumps(array).encode("utf-8")
-        new_meta = {"is_non_tensor": "1", "encoding": "json_array"}
-        pipe = self._client.pipeline()
-        pipe.set(self._data_key(key_path), serialized)
-        pipe.hset(self._meta_key(key_path), mapping=new_meta)
-        pipe.sadd(self._keys_registry_key, key_path)
-        await pipe.execute()
-        if self._keys_cache[0] is not None:
-            self._keys_cache[0].add(key_path)
-
     async def _abatch_set_non_tensor_at(
         self,
         items: list[tuple[str, Any]],
         idx: int | slice | torch.Tensor | list | range,
         tensor_items: dict[str, tuple[torch.Tensor, object]] | None = None,
     ):
+        """Write rows of non-tensor entries, and keep the rows that others write.
+
+        If another client changes an entry between the read and the write, this
+        reads and patches the entries again (#4361).
+        """
+        while not await self._atry_set_non_tensor_at(items, idx, tensor_items):
+            tensor_items = None  # already written
+
+    async def _atry_set_non_tensor_at(
+        self,
+        items: list[tuple[str, Any]],
+        idx: int | slice | torch.Tensor | list | range,
+        tensor_items: dict[str, tuple[torch.Tensor, object]] | None = None,
+    ) -> bool:
         """Batch read-modify-write for multiple non-tensor keys at once.
 
-        Equivalent to calling :meth:`_aset_non_tensor_at` for each item, but
-        uses a single pipeline for the reads and a single pipeline for the
-        writes, avoiding per-key ``_run_sync`` overhead. The *tensor_items*
-        are written with :meth:`_abatch_set_at` once the non-tensor values are
+        Uses a single pipeline for the reads and a single script for the
+        writes. Returns ``False``, without a write to these keys, if another
+        client changed one of them in between. On the first indexed write, an
+        entry goes from a single blob (``json`` / ``pickle``) to a
+        ``json_array`` of length ``batch_size[0]``. The *tensor_items* are
+        written with :meth:`_abatch_set_at` once the non-tensor values are
         checked, so that a raise writes nothing.
         """
         if not items:
-            return
+            return True
 
         # Phase 1: pipeline GET all keys + metadata
         pipe = self._client.pipeline()
@@ -659,7 +626,8 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
         batch_dim = self._batch_size[0] if self._batch_size else 1
 
         # Phase 2: patch arrays locally
-        write_pipe = self._client.pipeline()
+        keys = [self._keys_registry_key]
+        argv = []
         for i, (key_path, value) in enumerate(items):
             data = raw_results[2 * i]
             raw_meta = raw_results[2 * i + 1]
@@ -699,18 +667,19 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
                     array[j] = v
 
             serialized = json.dumps(array).encode("utf-8")
-            new_meta = {"is_non_tensor": "1", "encoding": "json_array"}
-            write_pipe.set(self._data_key(key_path), serialized)
-            write_pipe.hset(self._meta_key(key_path), mapping=new_meta)
-            write_pipe.sadd(self._keys_registry_key, key_path)
+            kind = meta.get("is_non_tensor", "") + meta.get("encoding", "")
+            keys += [self._data_key(key_path), self._meta_key(key_path)]
+            argv += ["" if data is None else data, kind, serialized, key_path]
 
         if tensor_items:
             await self._abatch_set_at(tensor_items)
-        # Phase 3: single write pipeline
-        await write_pipe.execute()
+        # Phase 3: single write script
+        if not await self._client.eval(_LUA_SET_JSON_ARRAYS, len(keys), *keys, *argv):
+            return False
         if self._keys_cache[0] is not None:
             for key_path, _ in items:
                 self._keys_cache[0].add(key_path)
+        return True
 
     async def _aget_tensor(self, key_path: str) -> torch.Tensor | None:
         """Retrieve a tensor from Redis. Returns None if not found.
@@ -1567,7 +1536,7 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
             return self
         if not isinstance(value, torch.Tensor) and not self._is_tensor_entry(key_path):
             # Non-tensor indexed write: RMW on the JSON array
-            self._run_sync(self._aset_non_tensor_at(key_path, value, idx))
+            self._run_sync(self._abatch_set_non_tensor_at([(key_path, value)], idx))
             return self
         items = {key_path: (value, idx)}
         self._run_sync(self._abatch_set_at(items))

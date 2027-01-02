@@ -6188,6 +6188,128 @@ class TestNonTensorIndexing:
             store.close()
             other.close()
 
+    @staticmethod
+    def _write_after_reads(store, monkeypatch, *writes):
+        """Call each of ``writes`` right after one of the next reads of ``store``."""
+        pipeline = store._client.pipeline
+        writes = list(writes)
+
+        def pipeline_then_other_writes(*args, **kwargs):
+            pipe = pipeline(*args, **kwargs)
+            execute = pipe.execute
+
+            async def execute_then_other_writes(*args, **kwargs):
+                result = await execute(*args, **kwargs)
+                if writes:
+                    writes.pop(0)()
+                return result
+
+            pipe.execute = execute_then_other_writes
+            return pipe
+
+        monkeypatch.setattr(store._client, "pipeline", pipeline_then_other_writes)
+        return writes
+
+    @pytest.mark.parametrize("set_at", [False, True])
+    @pytest.mark.parametrize("old", [None, "a", ["a", "b", "c", "d"]])
+    def test_non_tensor_row_write_keeps_rows_of_other_store(
+        self, store_kwargs, monkeypatch, old, set_at
+    ):
+        # #4361: a write of one row put back the rows that another store wrote
+        # between its read and its write
+        store = TensorDictStore(batch_size=[4], **store_kwargs)
+        other = TensorDictStore(batch_size=[4], td_id=store._td_id, **store_kwargs)
+        try:
+            if isinstance(old, list):
+                store[:] = {"s": old}
+            elif old is not None:
+                store["s"] = old
+            row_1 = old[1] if isinstance(old, list) else old
+            left = self._write_after_reads(
+                store,
+                monkeypatch,
+                lambda: other.__setitem__(3, {"s": "other"}),
+                lambda: other.__setitem__(slice(1, 3), {"s": "again"}),
+            )
+            if set_at:
+                store.set_at_("s", "mine", 0)
+            else:
+                store[0] = {"s": "mine"}
+            assert not left
+            assert other["s"].tolist() == ["mine", "again", "again", "other"]
+            # a write without another writer
+            store[1] = {"s": row_1}
+            assert other["s"].tolist() == ["mine", row_1, "again", "other"]
+        finally:
+            store.clear_redis()
+            store.close()
+            other.close()
+
+    def test_non_tensor_row_write_two_keys_and_tensor(self, store_kwargs, monkeypatch):
+        # #4361: the other store writes one of the two string entries, and the
+        # row of the tensor
+        store = TensorDictStore(batch_size=[2], **store_kwargs)
+        other = TensorDictStore(batch_size=[2], td_id=store._td_id, **store_kwargs)
+        try:
+            store[:] = {"s": ["a", "b"], "n": {"t": ["c", "d"]}, "x": torch.zeros(2)}
+            write_tensors = store._abatch_set_at
+            tensor_writes = []
+
+            async def count_then_write(items):
+                tensor_writes.append(list(items))
+                await write_tensors(items)
+
+            monkeypatch.setattr(store, "_abatch_set_at", count_then_write)
+            self._write_after_reads(
+                store,
+                monkeypatch,
+                lambda: other.__setitem__(1, {"n": {"t": "other"}, "x": 2.0}),
+            )
+            store[0] = {"s": "mine", "n": {"t": "mine"}, "x": torch.tensor(1.0)}
+            assert other["s"].tolist() == ["mine", "b"]
+            assert other["n", "t"].tolist() == ["mine", "other"]
+            assert other["x"].tolist() == [1.0, 2.0]
+            # the second try does not write the tensor again
+            assert tensor_writes == [["x"]]
+        finally:
+            store.clear_redis()
+            store.close()
+            other.close()
+
+    def test_non_tensor_row_write_after_entry_changed(self, store_kwargs, monkeypatch):
+        # #4361: a row write undid what another store did to the whole entry
+        store = TensorDictStore(batch_size=[2], **store_kwargs)
+        other = TensorDictStore(batch_size=[2], td_id=store._td_id, **store_kwargs)
+        reader = TensorDictStore(
+            batch_size=[2], td_id=store._td_id, cache_metadata=False, **store_kwargs
+        )
+        value = torch.ones(2, 3)
+        try:
+            store[:] = {"s": ["a", "b"]}
+            self._write_after_reads(store, monkeypatch, lambda: other.del_("s"))
+            store[0] = {"s": "mine"}
+            assert reader["s"].tolist() == ["mine", None]
+            # the two values have the same bytes, but not the same rows
+            rows = {"s": ["a", "b"]}
+            other["s"] = NonTensorData(rows["s"])
+            self._write_after_reads(
+                store, monkeypatch, lambda: other.__setitem__(slice(None), rows)
+            )
+            store[0] = {"s": "mine"}
+            assert reader["s"].tolist() == ["mine", "b"]
+            # the same error as if the tensor was there before the call
+            self._write_after_reads(
+                store, monkeypatch, lambda: other.__setitem__("s", value)
+            )
+            with pytest.raises(json.JSONDecodeError, match="holds a tensor"):
+                store[0] = {"s": "mine"}
+            assert torch.equal(reader["s"], value)
+        finally:
+            store.clear_redis()
+            store.close()
+            other.close()
+            reader.close()
+
     def test_non_tensor_per_element_read(self, store_kwargs):
         """ISSUE #1: ``store[i]["label"]`` must return the i-th element,
         not the whole blob."""
