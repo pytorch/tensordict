@@ -4490,23 +4490,27 @@ def _nul_keys(td: TensorDictBase) -> list[tuple[str, ...]]:
     return []
 
 
-def _files_in(td: TensorDictBase):
-    """Yields each h5 and zarr tensordict that ``td`` is, is a view of, or holds. No file is read."""
-    td = _unwrap(td)
-    if isinstance(td, PersistentTensorDict):
-        yield td
-        return
-    from tensordict._lazy import LazyStackedTensorDict
-
+def _files_in(td: TensorDictBase) -> list[PersistentTensorDict]:
+    """The h5 and zarr tensordicts that ``td`` is, is a view of, or holds. No file is read."""
+    if type(td) is not TensorDict:
+        td = _unwrap(td)
     if isinstance(td, TensorDict):
         held = td._tensordict.values()
-    elif isinstance(td, LazyStackedTensorDict):
-        held = td.tensordicts
-    else:  # a view, a TensorDictParams
-        held = [getattr(td, name, None) for name in ("_source", "_param_td")]
-    for value in held:
-        if is_tensor_collection(value) and not _pass_through(value):
-            yield from _files_in(value)
+    elif isinstance(td, PersistentTensorDict):
+        return [td]
+    else:  # a lazy stack, a view, a TensorDictParams
+        held = getattr(td, "tensordicts", None) or [
+            getattr(td, name, None) for name in ("_source", "_param_td")
+        ]
+    return [
+        file
+        for value in held
+        # the first test only saves time
+        if type(value) is not Tensor
+        and is_tensor_collection(value)
+        and not _pass_through(value)
+        for file in _files_in(value)
+    ]
 
 
 def _leaf_keys(value, prefix=()):
