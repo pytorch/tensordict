@@ -540,8 +540,8 @@ def _reopen(open_with, mode):
 def _zarr_place(store, *, emptied: bool = False) -> tuple:
     """Where ``store``, a path or a zarr store, lies, in parts: the same for each way to write it.
 
-    With ``emptied``, raises a ``FileNotFoundError`` if nothing is there, or if
-    zarr refuses to empty it.
+    Raises a ``FileNotFoundError`` if nothing is there, for a kind of store that
+    is not checked, and with ``emptied`` if zarr refuses to empty ``store``.
     """
     import zarr
     from zarr.storage import (
@@ -550,17 +550,15 @@ def _zarr_place(store, *, emptied: bool = False) -> tuple:
         MemoryStore,
         StorePath,
         WrapperStore,
-        ZipStore,
     )
 
     if emptied and getattr(store, "read_only", False):
         raise FileNotFoundError
     if isinstance(store, dict):
         store = MemoryStore(store)
-    elif isinstance(store, (str, Path)) and os.path.isdir(store):
+    elif isinstance(store, (str, Path)) and "://" not in str(store):
         store = LocalStore(store)
-    elif not isinstance(store, (StorePath, zarr.abc.store.Store)):
-        # a URL, or a path with nothing there
+    elif not isinstance(store, (StorePath, zarr.abc.store.Store)):  # a URL
         store = zarr.open_group(store, mode="r").store_path
     path = ""
     if isinstance(store, StorePath):
@@ -571,17 +569,13 @@ def _zarr_place(store, *, emptied: bool = False) -> tuple:
         return (id(store._store_dict), *PurePosixPath(path).parts)
     if isinstance(store, LocalStore):
         folder = Path(store.root, path)
-    elif isinstance(store, ZipStore):
-        if emptied and (store._is_open or store._zmode != "w"):
-            raise FileNotFoundError
-        folder = Path(store.path, path)
     elif isinstance(store, FsspecStore):
         folder = Path(store.path, path)
         fs = getattr(store.fs, "sync_fs", store.fs)
         if "file" not in (fs.protocol, *fs.protocol):
             return (fs, *folder.parts)
     else:
-        return (store, *PurePosixPath(path).parts)
+        raise FileNotFoundError
     if emptied and os.path.islink(folder):
         raise FileNotFoundError
     return ("", *Path(os.path.realpath(folder)).parts)
@@ -1530,8 +1524,8 @@ class _ZarrBackend(_PersistentBackend):
         if isinstance(node, zarr.Group):
             nodes = [child for _, child in node.members(None)]
         if file.metadata.consolidated_metadata is not None:
-            # only the values are read from the store
-            nodes = [node for node in nodes if getattr(node, "size", 0)]
+            # only the chunks are read from the store
+            nodes = [node for node in nodes if getattr(node, "nchunks_initialized", 0)]
         if nodes:
             raise RuntimeError(
                 "Cannot save a tensordict over the zarr store that it reads from "

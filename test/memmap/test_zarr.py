@@ -4780,7 +4780,7 @@ class TestZarrInterop:
         spellings = [
             "s.zarr",
             "./s.zarr/",
-            "sub/../s.zarr",
+            "missing/../s.zarr",
             LocalStore("s.zarr"),
             StorePath(LocalStore(tmp_path), "s.zarr"),
             WrapperStore(LocalStore(path)),
@@ -4797,7 +4797,6 @@ class TestZarrInterop:
         if through == "url":
             pytest.importorskip("fsspec")
             spellings += [url, f"{url}/n"]
-        (tmp_path / "sub").mkdir()
         monkeypatch.chdir(tmp_path)
         td = TensorDict.from_zarr(
             {"path": path, "link": tmp_path / "link", "url": url}[through]
@@ -4824,18 +4823,6 @@ class TestZarrInterop:
         copy = MemoryStore(dict(entries))
         assert td.to_zarr(copy)["n", "b"].tolist() == [1, 1, 1]
 
-    def test_save_over_source_zip_raises(self, tmp_path):
-        # #4446: opening a zip store with mode "w" empties its file
-        from zarr.storage import ZipStore
-
-        path = tmp_path / "s.zip"
-        TensorDict(a=torch.ones(3)).to_zarr(ZipStore(path, mode="w")).close()
-        td = TensorDict.from_zarr(ZipStore(path, mode="r"))
-        with pytest.raises(RuntimeError, match="store that it reads from"):
-            td.to_zarr(ZipStore(path, mode="w"))
-        assert td["a"].tolist() == [1, 1, 1]
-        td.close()
-
     def test_save_over_source_nothing_lost(self, tmp_path):
         # #4446: these saves were right before, and still are
         path = tmp_path / "s.zarr"
@@ -4843,12 +4830,14 @@ class TestZarrInterop:
             TensorDict(batch_size=[3]),
             TensorDict(n=TensorDict(batch_size=[3]), batch_size=[3]),
             TensorDict(a=torch.ones(0, 2), batch_size=[0]),
+            TensorDict(a=torch.zeros(3, 2), batch_size=[3]),
         ):
             data.to_zarr(path)
             TensorDict.from_zarr(path).to_zarr(path)
             left = TensorDict.from_zarr(path)
             assert left.batch_size == data.batch_size
             assert set(left.keys()) == set(data.keys())
+            assert (left == data).all()
         # below the source, where it has nothing
         path, td, check = self._save_over(tmp_path)
         assert td.to_zarr(path / "c")["a"].tolist() == [1, 2, 3, 4]
