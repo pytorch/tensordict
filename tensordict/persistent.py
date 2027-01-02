@@ -582,6 +582,8 @@ def _empties_source(file, filename) -> bool:
         return False
     # what the store holds now, in the part that would be emptied: an error if nothing
     path = "/".join(target[n:])
+    if path:
+        file[path]  # an error if the open tensordict does not know it
     node = zarr.open(file.store_path, path=path, mode="r", use_consolidated=False)
     nodes = [x for _, x in node.members(None)] if hasattr(node, "members") else [node]
     if file.metadata.consolidated_metadata is None:
@@ -1518,7 +1520,7 @@ class _ZarrBackend(_PersistentBackend):
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
                 empties = _empties_source(td.file, filename)
-        except Exception:
+        except (FileNotFoundError, KeyError, TypeError, ValueError):
             return  # nothing there to lose, or damaged metadata: the save goes on
         if empties:
             raise RuntimeError(

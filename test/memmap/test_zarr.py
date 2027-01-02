@@ -4917,6 +4917,39 @@ class TestZarrInterop:
         assert td.to_zarr(path / "c")["a"].tolist() == [1, 2, 3, 4]
         check()
 
+    def test_save_below_source_twice(self, tmp_path):
+        # #4446: the open tensordict does not know the group of the first save
+        from zarr.storage import LocalStore, StorePath
+
+        path, td, check = self._save_over(tmp_path)
+        for _ in range(2):
+            for source in (td, TensorDict.from_zarr(path)):
+                source[:2].to_zarr(path / "new")
+                source["n"].to_zarr(StorePath(LocalStore(path), "n/new"))
+                source.clone(newfile=path / "copy")
+                left = TensorDict.from_zarr(path / "new")
+                assert left["a"].tolist() == [1, 2]
+                assert (TensorDict.from_zarr(path / "n" / "new")["b"] == 1).all()
+                left = TensorDict.from_zarr(path / "copy")
+                assert left["a"].tolist() == [1, 2, 3, 4]
+                check()
+
+    def test_save_over_source_check_fails(self, tmp_path, monkeypatch):
+        # #4446: an error such as "Too many open files" in the check, or one that
+        # a signal handler raises, ends the save before the store is emptied
+        import zarr
+
+        path, td, check = self._save_over(tmp_path)
+
+        def fail(*args, **kwargs):
+            raise OSError(24, "Too many open files")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(zarr, "open", fail)
+            with pytest.raises(OSError, match="Too many open files"):
+                td.to_zarr(path)
+        check()
+
     @pytest.mark.parametrize("mode", ["r", "r+"])
     @pytest.mark.parametrize("kind", ["array", "damaged", "empty_file", "group"])
     @pytest.mark.parametrize("url", [False, True])
