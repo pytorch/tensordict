@@ -52,6 +52,7 @@ from tensordict.base import (
     _refuse_packed,
     _register_tensor_class,
     _unwrap,
+    _unwrap_params,
     BEST_ATTEMPT_INPLACE,
     is_tensor_collection,
     T,
@@ -546,6 +547,48 @@ def _reopen(open_with, mode, filename):
             # something is there
             return open_with("r+")
     return open_with(mode)
+
+
+def _zarr_place(store) -> tuple[str, ...]:
+    """The folder or the dict of ``store``, in parts. Two stores with data in common agree in the parts that both have."""
+    from zarr.storage import LocalStore, StorePath, WrapperStore
+
+    path = ""
+    if isinstance(store, StorePath):
+        store, path = store.store, store.path
+    while isinstance(store, WrapperStore):
+        store = store._store
+    store = getattr(store, "_store_dict", store)  # of a MemoryStore
+    if isinstance(store, dict):
+        return Path(str(id(store)), path).parts
+    # a zip file, and a store that fsspec opens, have a path
+    name = "root" if isinstance(store, LocalStore) else "path"
+    scheme, _, root = str(getattr(store, name, store)).rpartition("://")
+    scheme = getattr(getattr(store, "fs", None), "protocol", scheme)
+    if scheme not in ("", "file", "local", ("file", "local")):
+        # a remote store: a relative path, which no local folder has
+        return Path("remote", root.strip("/"), path).parts
+    return Path(os.path.realpath(Path(root, path))).parts
+
+
+def _changes_source(td, filename) -> bool:
+    """Whether a save to the zarr store ``filename`` deletes, or adds to, what it still has to read from ``td`` (#4446)."""
+    from zarr.core.sync import sync
+    from zarr.storage import StorePath
+
+    target, source = _zarr_place(filename), _zarr_place(td.file.store_path)
+    if target[: len(source)] != source[: len(target)]:
+        return False
+    below = target[len(source) :]
+    if below:
+        if td.file.metadata.consolidated_metadata is None:
+            # td lists what stands in the store now, so also a new group in one
+            # of its own: the save would copy it into itself, without end
+            if isinstance(filename, StorePath):
+                return True  # zarr also makes the groups above it
+            below = below[:-1]
+        return "/".join(below) in td.file
+    return not sync(td.file.store_path.is_empty())  # deleted before
 
 
 def _cached_nested(nested):
@@ -2028,7 +2071,7 @@ class _ZarrBackend(_PersistentBackend):
     def move(self, file, old_key, new_key) -> None:
         if self.contains(file, new_key):
             raise KeyError(f"key {new_key} already present in TensorDict.")
-        if not old_key.strip("/") and not file.read_only:
+        if not old_key.strip("/\\") and not file.read_only:
             # #4294: the path names the group itself, which the copy below
             # would copy into its own child, then delete. zarr raises first
             # where it finds no node, as before, else h5py's error:
@@ -2496,7 +2539,9 @@ class PersistentTensorDict(
         """Writes a dict or a tensordict to a new HDF5 file or Zarr store and returns it opened.
 
         The file is created, or truncated if it exists, and the result is open
-        for reading and writing.
+        for reading and writing. An input that reads from the zarr store at
+        ``filename`` is read into memory first, so it must fit there. If such a
+        save is interrupted, the data that it has not written yet is lost.
 
         Args:
             input_dict (dict or TensorDictBase): the data to write.
@@ -2597,7 +2642,7 @@ class PersistentTensorDict(
         metadata = None
         if _has_batch_size:
             metadata = _attrs_metadata(batch_size, _source_names(input_dict, names))
-        source = input_dict
+        source = values = input_dict
         if not is_tensor_collection(source):
             source = TensorDict(source, batch_size=batch_size)
         opener = backend_cls(locking=cls.LOCKING)
@@ -2605,6 +2650,12 @@ class PersistentTensorDict(
             # raises before an existing file is emptied (#4090)
             for key in _nul_keys(source):
                 opener.path(key, new=True)
+        if (
+            backend == "zarr"
+            and _td_base._FILES_OPENED
+            and any(_changes_source(td, filename) for td in _zarr_files_in(source))
+        ):
+            source = values = source.to_tensordict()
         file = opener.open_new_file(filename, metadata)
 
         # let's make a tensordict first
@@ -2642,7 +2693,7 @@ class PersistentTensorDict(
         out._backend.finalize(out.file)
         # checked once the file is written, so that a call that fails in the
         # storage library keeps its error
-        collision = _path_collision(input_dict, backend)
+        collision = _path_collision(values, backend)
         if collision is not None:
             out.close()
             raise ValueError(collision)
@@ -3475,6 +3526,28 @@ class PersistentTensorDict(
         new = _unravel_key_to_tuple(new_key)
         old_path = self._process_key(old)
         new_path = self._process_key(new, new=True)
+        # with "/" in a key part, or a part that is "" or ".", one path can be the
+        # other, or lie in it, although the keys do not show it (#4331)
+        parts = new_parts = []
+        overlap = False
+        keys = old + new
+        # zarr reads a backslash as "/"
+        slash = "/" if self.backend == "h5" else ("/", "\\")
+        if "" in keys or "." in keys or not set(slash).isdisjoint("".join(keys)):
+            parts, new_parts = self._path_parts(old_path), self._path_parts(new_path)
+            overlap = all(a == b for a, b in zip(parts, new_parts))
+
+        def check_delete(loses):
+            # raise before the delete of new_path: the entry would go with it, or
+            # the move after it would fail. h5 cannot move a path that ends in
+            # ".", and zarr cannot write an array at one that ends in "/"
+            if self.backend == "h5":
+                loses = loses or old_path.rstrip("/").rpartition("/")[2] == "."
+            elif new_path.endswith("/"):
+                loses = loses or self._backend.is_array(self._get_array(old))
+            if loses and not self._storage_is_read_only():
+                raise KeyError(f"key {new_path} already present in TensorDict.")
+
         if (
             old
             and new
@@ -3494,6 +3567,7 @@ class PersistentTensorDict(
             and self._backend.contains(self.file, new_path)
             and self._backend.contains(self.file, old_path)
         ):
+            check_delete(overlap)
             # the backends refuse to move onto an existing node (rename_key_
             # has checked safe): overwrite it, as TensorDict does
             self._backend.delete(self.file, new_path)
@@ -3504,6 +3578,9 @@ class PersistentTensorDict(
             and old[: len(new)] == new
             and self._backend.contains(self.file, old_path)
         ):
+            # a path without a name is the group itself, and a name beside one
+            # that ends in "/" would be inside it
+            check_delete(not new_path or new_path.endswith(slash))
             # the entry replaces the key that holds it, as in TensorDict: move
             # it out of that key before the key is deleted
             moved_path = new_path + "_"
@@ -3513,7 +3590,17 @@ class PersistentTensorDict(
             self._backend.delete(self.file, new_path)
             self._forget_nested(new)
             old_path = moved_path
-        if old and len(new) > len(old) and new[: len(old)] == old:
+        if (
+            old
+            and len(new) > len(old)
+            and new[: len(old)] == old
+            # the name beside a group that ends in "/" is inside it: the next
+            # branch raises. The backends refuse it for an array
+            and (
+                not old_path.endswith(slash)
+                or self._backend.is_array(self._get_array(old, None))
+            )
+        ):
             # the backends cannot move a node inside itself: move it aside
             # first, as TensorDict pops the entry before it sets it
             moved_path = old_path + "_"
@@ -3522,9 +3609,28 @@ class PersistentTensorDict(
             self._backend.move(self.file, old_path, moved_path)
             self._forget_nested(old)
             old_path = moved_path
+        elif (
+            overlap
+            and 0 < len(parts) < len(new_parts)
+            and self._backend.contains(self.file, old_path)
+            and not self._backend.is_array(self._get_array(old))
+            and not self._storage_is_read_only()
+        ):
+            # h5 would lose the group, and the copy of zarr never ends
+            raise KeyError(
+                f"Cannot move the key {old_path} into itself, to {new_path}."
+            )
         self._backend.move(self.file, old_path, new_path)
         if old:
             self._forget_nested(old)
+
+    def _path_parts(self, path: str) -> list[str]:
+        """The names on ``path``, from the root of an h5 file, or from this group on zarr."""
+        if self.backend == "zarr":
+            path = path.replace("\\", "/")
+        elif not path.startswith("/"):
+            path = f"{self.file.name}/{path}"
+        return [part for part in path.split("/") if part not in ("", ".")]
 
     def _forget_nested(self, key: tuple) -> None:
         """Drops the cached nested tensordicts at or under ``key``, whose node has moved or gone.
@@ -4212,6 +4318,8 @@ class PersistentTensorDict(
                     "with a new PersistentTensorDict instance."
                 )
                 newfile = self._backend.new_temp_filename()
+            if self.backend == "zarr" and _changes_source(self, newfile):
+                return self._clone(newfile={})._clone(newfile=newfile)
             f_dest = self._backend.open_new_file(newfile)
             f_src = self.file
             # is_leaf=_is_leaf_nontensor ensures non-tensor entries are copied too
@@ -4417,6 +4525,32 @@ def _nul_keys(td: TensorDictBase) -> list[tuple[str, ...]]:
     # h5 and zarr in a local folder can't hold such a key; other stores raise
     # at the write
     return []
+
+
+def _zarr_files_in(td: TensorDictBase) -> list[PersistentTensorDict]:
+    """The zarr tensordicts that ``td`` is, is a view of, or holds, each once. No file is read."""
+    files, todo = {}, [td]
+    while todo:
+        td = todo.pop()
+        if type(td) is not TensorDict:
+            td = _unwrap_params(td)
+        if isinstance(td, TensorDict):
+            held = td._tensordict.values()
+        elif isinstance(td, PersistentTensorDict):
+            if td.backend == "zarr":
+                files[id(td)] = td
+            continue
+        else:  # a lazy stack or a view
+            held = getattr(td, "tensordicts", None) or [getattr(td, "_source", None)]
+        for value in held:
+            cls = type(value)
+            # the tests of the class only save time
+            if cls is not Tensor and (
+                cls is TensorDict
+                or (is_tensor_collection(value) and not _pass_through(value))
+            ):
+                todo.append(value)
+    return list(files.values())
 
 
 def _leaf_keys(value, prefix=()):
