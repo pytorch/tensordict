@@ -4548,9 +4548,13 @@ def _nul_keys(td: TensorDictBase) -> list[tuple[str, ...]]:
 
 def _zarr_files_in(td: TensorDictBase) -> list[PersistentTensorDict]:
     """The zarr tensordicts that ``td`` is, is a view of, or holds, each once. No file is read."""
-    files, todo = {}, [td]
+    files, seen, todo = {}, {}, [td]
     while todo:
         td = todo.pop()
+        if id(td) in seen:
+            # held twice, or a tensordict that holds itself
+            continue
+        seen[id(td)] = td
         if type(td) is not TensorDict:
             td = _unwrap_params(td)
         if isinstance(td, TensorDict):

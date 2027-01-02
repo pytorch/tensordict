@@ -5109,6 +5109,16 @@ class TestZarrInterop:
         finally:
             fsspec.filesystem("memory").rm("bucket-4446", recursive=True)
 
+    def test_sources_of_cycle(self, tmp_path):
+        # follow-up of #4446: a tensordict that holds itself. The search for the
+        # stores that it reads, and so to_zarr(), did not end
+        store = TensorDict(a=torch.ones(3)).to_zarr(tmp_path / "s.zarr")
+        td = TensorDict(store=store)
+        td["n"] = TensorDict(td=td, again=store)
+        assert td["n", "td"] is td
+        (found,) = tensordict_persistent._zarr_files_in(td)
+        assert found is store
+
     @pytest.mark.parametrize("nested", [False, True])
     def test_clone_without_newfile(self, tmp_path, nested):
         # #3933: clone() with no destination copies to a temporary store
