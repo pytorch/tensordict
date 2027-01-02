@@ -61,11 +61,3 @@ True
 >>> isinstance(td["a"], torch.Tensor)
 True
 ```
-
-data_ptr()
-
-Returns the address of the first element of the payload, as [`torch.Tensor.data_ptr()`](https://docs.pytorch.org/docs/stable/generated/torch.Tensor.data_ptr.html#torch.Tensor.data_ptr).
-
-untyped_storage()
-
-Returns the storage of the payload, as [`torch.Tensor.untyped_storage()`](https://docs.pytorch.org/docs/stable/generated/torch.Tensor.untyped_storage.html#torch.Tensor.untyped_storage).

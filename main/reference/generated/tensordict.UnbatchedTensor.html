@@ -79,7 +79,7 @@
 
 <meta name="llm:navigation-file" content="https://docs.pytorch.org/tensordict/stable/llms.txt">
 <meta name="llm:sitemap" content="https://docs.pytorch.org/tensordict/stable/sitemap.xml">
-<meta name="llm:version" content="main (0.17.0.dev8027+g05866998a.d20270102)">
+<meta name="llm:version" content="main (0.17.0.dev8033+g4c3267d2c.d20270102)">
 <meta name="llm:project" content="tensordict">
 <meta name="llm:page-type" content="api">
 <link rel="alternate" type="text/plain" href="https://docs.pytorch.org/tensordict/stable/llms.txt" title="LLM Navigation Guide">
@@ -185,7 +185,7 @@
   fbq('track', 'PageView');
 </script>
 <script>
-  document.documentElement.setAttribute('data-version', 'main (0.17.0.dev8027+g05866998a.d20270102)');
+  document.documentElement.setAttribute('data-version', 'main (0.17.0.dev8033+g4c3267d2c.d20270102)');
 </script>
 <noscript>
   <img height="1" width="1" src="https://www.facebook.com/tr?id=243028289693773&ev=PageView&noscript=1" />
@@ -1845,18 +1845,6 @@ of the payload. Defaults to <code class="docutils literal notranslate"><span cla
 <span class="go">True</span>
 </pre></div>
 </div>
-<dl class="py method">
-<dt class="sig sig-object py" id="tensordict.UnbatchedTensor.data_ptr">
-<span class="sig-name descname"><span class="pre">data_ptr</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span><a class="headerlink" href="#tensordict.UnbatchedTensor.data_ptr" title="Link to this definition">#</a></dt>
-<dd><p>Returns the address of the first element of the payload, as <a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.Tensor.data_ptr.html#torch.Tensor.data_ptr" title="(in PyTorch v2.16)"><code class="xref py py-meth docutils literal notranslate"><span class="pre">torch.Tensor.data_ptr()</span></code></a>.</p>
-</dd></dl>
-
-<dl class="py method">
-<dt class="sig sig-object py" id="tensordict.UnbatchedTensor.untyped_storage">
-<span class="sig-name descname"><span class="pre">untyped_storage</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span><a class="headerlink" href="#tensordict.UnbatchedTensor.untyped_storage" title="Link to this definition">#</a></dt>
-<dd><p>Returns the storage of the payload, as <a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.Tensor.untyped_storage.html#torch.Tensor.untyped_storage" title="(in PyTorch v2.16)"><code class="xref py py-meth docutils literal notranslate"><span class="pre">torch.Tensor.untyped_storage()</span></code></a>.</p>
-</dd></dl>
-
 </dd></dl>
 
 </section>
@@ -1978,11 +1966,7 @@ of the payload. Defaults to <code class="docutils literal notranslate"><span cla
   </div>
   <nav class="bd-toc-nav page-toc" aria-labelledby="pst-page-navigation-heading-2">
     <ul class="visible nav section-nav flex-column">
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#tensordict.UnbatchedTensor"><code class="docutils literal notranslate"><span class="pre">UnbatchedTensor</span></code></a><ul class="visible nav section-nav flex-column">
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensordict.UnbatchedTensor.data_ptr"><code class="docutils literal notranslate"><span class="pre">UnbatchedTensor.data_ptr()</span></code></a></li>
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensordict.UnbatchedTensor.untyped_storage"><code class="docutils literal notranslate"><span class="pre">UnbatchedTensor.untyped_storage()</span></code></a></li>
-</ul>
-</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#tensordict.UnbatchedTensor"><code class="docutils literal notranslate"><span class="pre">UnbatchedTensor</span></code></a></li>
 </ul>
   </nav></div>
     
@@ -2219,7 +2203,7 @@ of the payload. Defaults to <code class="docutils literal notranslate"><span cla
        "headline": "UnbatchedTensor",
        "description": "A dict[str, torch.Tensor] that behaves like one tensor. - UnbatchedTensor",
        "url": "/reference/generated/tensordict.UnbatchedTensor.html",
-       "articleBody": "UnbatchedTensor# class tensordict.UnbatchedTensor(data, batch_size=None)# Bases: _UnbatchedTensorMixin, Tensor A tensor entry that has no batch dimensions and that batch operations leave unchanged. Warning UnbatchedTensor is experimental: its API can change in a minor release without a deprecation cycle. Use it for an entry that belongs to the whole batch and does not have the batch dimensions: a lookup table, the parameters of a model, a mask shared by every element. A plain tensor entry must have a shape that starts with the batch size. An UnbatchedTensor can have any shape. See UnbatchedTensor. In a tensordict, the shape operations of the tensordict (indexing, reshape, unsqueeze, squeeze, transpose\u2026) return the unbatched entry with its data and shape unchanged. Other operations (arithmetic, clone, to\u2026) apply to it as to any tensor, and return an UnbatchedTensor. It is a torch.Tensor subclass, so td[\"a\"] can be used as a tensor. An UnbatchedTensor has these constraints: Indexed assignment (td[:, :2] = other) leaves an unbatched entry unchanged if other does not have that key. If other has it with a payload of the same shape, the payload is written whole, whatever the index, because the whole batch shares it. auto_batch_size_() ignores unbatched entries: the batch size comes from the other entries. Parameters: data (Tensor or array-like) \u2013 the payload. Data that is not a tensor is converted with torch.as_tensor(). batch_size (Size or list of int, optional) \u2013 the batch size of the tensordict that holds the tensor, read by torch.vmap(). A tensordict sets it when the tensor is stored, so you rarely pass it. It does not change the shape of the payload. Defaults to None, which gives []. Examples \u003e\u003e\u003e import torch \u003e\u003e\u003e from tensordict import TensorDict, UnbatchedTensor \u003e\u003e\u003e td = TensorDict( ... a=UnbatchedTensor(torch.zeros(3, 4)), b=torch.zeros(2, 3), batch_size=[2] ... ) \u003e\u003e\u003e td[0][\"a\"].shape torch.Size([3, 4]) \u003e\u003e\u003e td_reshaped = td.reshape(1, 2) \u003e\u003e\u003e td_reshaped[\"a\"].shape torch.Size([3, 4]) \u003e\u003e\u003e td_reshaped[\"a\"].data_ptr() == td[\"a\"].data_ptr() True \u003e\u003e\u003e isinstance(td[\"a\"], torch.Tensor) True data_ptr()# Returns the address of the first element of the payload, as torch.Tensor.data_ptr(). untyped_storage()# Returns the storage of the payload, as torch.Tensor.untyped_storage().",
+       "articleBody": "UnbatchedTensor# class tensordict.UnbatchedTensor(data, batch_size=None)# Bases: _UnbatchedTensorMixin, Tensor A tensor entry that has no batch dimensions and that batch operations leave unchanged. Warning UnbatchedTensor is experimental: its API can change in a minor release without a deprecation cycle. Use it for an entry that belongs to the whole batch and does not have the batch dimensions: a lookup table, the parameters of a model, a mask shared by every element. A plain tensor entry must have a shape that starts with the batch size. An UnbatchedTensor can have any shape. See UnbatchedTensor. In a tensordict, the shape operations of the tensordict (indexing, reshape, unsqueeze, squeeze, transpose\u2026) return the unbatched entry with its data and shape unchanged. Other operations (arithmetic, clone, to\u2026) apply to it as to any tensor, and return an UnbatchedTensor. It is a torch.Tensor subclass, so td[\"a\"] can be used as a tensor. An UnbatchedTensor has these constraints: Indexed assignment (td[:, :2] = other) leaves an unbatched entry unchanged if other does not have that key. If other has it with a payload of the same shape, the payload is written whole, whatever the index, because the whole batch shares it. auto_batch_size_() ignores unbatched entries: the batch size comes from the other entries. Parameters: data (Tensor or array-like) \u2013 the payload. Data that is not a tensor is converted with torch.as_tensor(). batch_size (Size or list of int, optional) \u2013 the batch size of the tensordict that holds the tensor, read by torch.vmap(). A tensordict sets it when the tensor is stored, so you rarely pass it. It does not change the shape of the payload. Defaults to None, which gives []. Examples \u003e\u003e\u003e import torch \u003e\u003e\u003e from tensordict import TensorDict, UnbatchedTensor \u003e\u003e\u003e td = TensorDict( ... a=UnbatchedTensor(torch.zeros(3, 4)), b=torch.zeros(2, 3), batch_size=[2] ... ) \u003e\u003e\u003e td[0][\"a\"].shape torch.Size([3, 4]) \u003e\u003e\u003e td_reshaped = td.reshape(1, 2) \u003e\u003e\u003e td_reshaped[\"a\"].shape torch.Size([3, 4]) \u003e\u003e\u003e td_reshaped[\"a\"].data_ptr() == td[\"a\"].data_ptr() True \u003e\u003e\u003e isinstance(td[\"a\"], torch.Tensor) True",
        "author": {
          "@type": "Organization",
          "name": "PyTorch Contributors",
