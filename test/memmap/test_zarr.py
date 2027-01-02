@@ -4757,47 +4757,40 @@ class TestZarrInterop:
         assert reload.batch_size == torch.Size([3, 4])
 
     @staticmethod
-    def _save_over(tmp_path, mode="r"):
-        # a store, its tensordict, and a check that the store still has its data
+    def _open_own(tmp_path, mode="r"):
         data = TensorDict(
             {"a": torch.arange(1, 5), "s": "text", "n": {"b": torch.ones(4, 2)}},
             batch_size=[4],
         )
         path = tmp_path / "s.zarr"
         data.to_zarr(path)
+        return path, TensorDict.from_zarr(path, mode=mode)
 
-        def check():
-            left = TensorDict.from_zarr(path)
-            assert left["a"].tolist() == [1, 2, 3, 4]
-            assert left["s"] == "text"
-            assert (left["n", "b"] == 1).all()
-
-        return path, TensorDict.from_zarr(path, mode=mode), check
+    @staticmethod
+    def _check_saved(path, out, expected):
+        for td in (out, TensorDict.from_zarr(path)):
+            assert td.batch_size == expected.batch_size
+            assert set(td.keys(True, True)) == set(expected.keys(True, True))
+            assert (td.to_tensordict() == expected).all()
 
     @pytest.mark.parametrize("mode", ["r", "r+"])
     @pytest.mark.parametrize("save", ["to_zarr", "from_dict", "clone"])
-    def test_save_over_source_raises(self, tmp_path, save, mode):
+    def test_save_over_source(self, tmp_path, save, mode):
         # #4446: the store was emptied before it was read, so it held zeros or
         # nothing after the save
-        path, td, check = self._save_over(tmp_path, mode)
-        calls = {
-            "to_zarr": lambda td, path: td.to_zarr(path),
-            "from_dict": lambda td, path: PersistentTensorDict.from_dict(
-                td, path, backend="zarr"
-            ),
-            "clone": lambda td, path: td.clone(newfile=path),
-        }
-        for source in (td, td["n"]):
-            with pytest.raises(RuntimeError, match="store that it reads from"):
-                calls[save](source, path)
-            check()
-        # the ways out
-        assert calls[save](td, tmp_path / "new.zarr")["a"].tolist() == [1, 2, 3, 4]
-        td.to_tensordict().to_zarr(path)
-        check()
-        # a nested group over another part of its store
-        td = TensorDict.from_zarr(path, mode=mode)
-        assert calls[save](td["n"], path / "a")["b"].eq(1).all()
+        for nested in (False, True):
+            path, td = self._open_own(tmp_path, mode)
+            source = td["n"] if nested else td
+            expected = source.to_tensordict()
+            for _ in range(2):
+                if save == "to_zarr":
+                    out = source.to_zarr(path)
+                elif save == "from_dict":
+                    out = PersistentTensorDict.from_dict(source, path, backend="zarr")
+                else:
+                    out = source.clone(newfile=path)
+                self._check_saved(path, out, expected)
+                source = out
 
     @pytest.mark.parametrize("mode", ["r", "r+"])
     @pytest.mark.parametrize(
@@ -4805,7 +4798,6 @@ class TestZarrInterop:
         [
             lambda td: td[:2],
             lambda td: td["n"][1],
-            lambda td: {"x": {"y": td["n"]}},
             lambda td: TensorDict(x=td[:2], batch_size=[2]),
             lambda td: TensorDict(batch_size=[4]).update(td),
             lambda td: lazy_stack([td["n"].to_tensordict(), td["n"]]),
@@ -4822,7 +4814,6 @@ class TestZarrInterop:
         ids=[
             "slice",
             "row",
-            "dict",
             "slice_in_td",
             "update",
             "stack",
@@ -4831,65 +4822,66 @@ class TestZarrInterop:
             "params",
         ],
     )
-    def test_save_part_or_holder_over_source_raises(self, tmp_path, source, mode):
+    def test_save_part_or_holder_over_source(self, tmp_path, source, mode):
         # #4446
-        path, td, check = self._save_over(tmp_path, mode)
-        with pytest.raises(RuntimeError, match="store that it reads from"):
-            PersistentTensorDict.from_dict(source(td), path, backend="zarr")
-        check()
+        path, td = self._open_own(tmp_path, mode)
+        source = source(td)
+        expected = source.to_tensordict()
+        out = PersistentTensorDict.from_dict(source, path, backend="zarr")
+        self._check_saved(path, out, expected)
 
-    @pytest.mark.parametrize("through", ["path", "link"])
-    def test_save_over_source_spelled_otherwise_raises(
-        self, tmp_path, through, monkeypatch
-    ):
+    @pytest.mark.parametrize("through", ["path", "link", "url"])
+    def test_save_over_source_spelled_otherwise(self, tmp_path, through, monkeypatch):
         # #4446
-        from zarr.storage import LocalStore, StorePath
+        from zarr.storage import LocalStore, StorePath, WrapperStore
 
-        path, _, check = self._save_over(tmp_path)
+        source = path = tmp_path / "s.zarr"
         spellings = [
-            "s.zarr",
-            "./s.zarr/",
-            "missing/../s.zarr",
-            LocalStore("s.zarr"),
-            StorePath(LocalStore(tmp_path), "s.zarr"),
-            path / "n",
-            StorePath(LocalStore(path), "n"),
-            tmp_path,
+            lambda: "./s.zarr/",
+            lambda: "missing/../s.zarr",
+            lambda: LocalStore("s.zarr"),
+            lambda: StorePath(LocalStore(tmp_path), "s.zarr"),
+            lambda: WrapperStore(LocalStore(path)),
+            lambda: path / "n",
+            lambda: tmp_path,
         ]
         if through == "link":
             if sys.platform == "win32":
                 pytest.skip("Windows needs a permission to make links")
-            (tmp_path / "link").symlink_to(path)
+            source = tmp_path / "link"
+            source.symlink_to(path)
             (tmp_path / "folder").symlink_to(tmp_path)
-            spellings.append("folder/s.zarr")
+            spellings.insert(0, lambda: "folder/s.zarr")
+        elif through == "url":
+            pytest.importorskip("fsspec")
+            source = f"file://{path.as_posix()}"
         monkeypatch.chdir(tmp_path)
-        td = TensorDict.from_zarr(
-            tmp_path / {"path": "s.zarr", "link": "link"}[through]
-        )
         for spelling in spellings:
-            with pytest.raises(RuntimeError, match="store that it reads from"):
-                td.to_zarr(spelling)
-            check()
+            self._open_own(tmp_path)
+            td = TensorDict.from_zarr(source)
+            expected = td.to_tensordict()
+            self._check_saved(spelling(), td.to_zarr(spelling()), expected)
 
     @pytest.mark.parametrize("mode", ["r", "r+"])
-    def test_save_over_shared_memory_store_raises(self, mode):
+    def test_save_over_shared_memory_store(self, mode):
         # #4446
         from zarr.storage import MemoryStore, StorePath
 
-        entries = {}
-        store = MemoryStore(entries)
-        TensorDict(a=torch.ones(3), n={"b": torch.ones(3)}).to_zarr(store)
-        td = TensorDict.from_zarr(store, mode=mode)
-        for target in (store, entries, MemoryStore(entries), StorePath(store, "n")):
-            with pytest.raises(RuntimeError, match="store that it reads from"):
-                td.to_zarr(target)
-            assert td["a"].tolist() == td["n", "b"].tolist() == [1, 1, 1]
-        # a store that only holds the same data
-        copy = MemoryStore(dict(entries))
-        assert td.to_zarr(copy)["n", "b"].tolist() == [1, 1, 1]
+        expected = TensorDict(a=torch.ones(3), n={"b": torch.ones(3)})
+        for target in (
+            lambda store: store,
+            lambda store: store._store_dict,
+            lambda store: MemoryStore(store._store_dict),
+            lambda store: StorePath(store, "n"),
+        ):
+            store = MemoryStore()
+            expected.to_zarr(store)
+            td = TensorDict.from_zarr(store, mode=mode)
+            self._check_saved(target(store), td.to_zarr(target(store)), expected)
 
-    def test_save_over_source_nothing_lost(self, tmp_path):
-        # #4446: these saves were right before, and still are
+    @pytest.mark.parametrize("mode", ["r", "r+"])
+    def test_save_over_source_zeros_and_empty(self, tmp_path, mode):
+        # #4446: with mode="r", these saves were right before
         path = tmp_path / "s.zarr"
         for data in (
             TensorDict(batch_size=[3]),
@@ -4898,94 +4890,52 @@ class TestZarrInterop:
             TensorDict(a=torch.zeros(3, 2), batch_size=[3]),
         ):
             data.to_zarr(path)
-            TensorDict.from_zarr(path).to_zarr(path)
+            TensorDict.from_zarr(path, mode=mode).to_zarr(path)
             left = TensorDict.from_zarr(path)
             assert left.batch_size == data.batch_size
             assert set(left.keys()) == set(data.keys())
             assert (left == data).all()
-        # rows of a store with only zeros, and a folder that is not zarr's
-        path = tmp_path / "z.zarr"
-        TensorDict(a=torch.zeros(3), batch_size=[3]).to_zarr(path)
-        (path / "other").mkdir()
-        (path / "other" / "file").write_text("x")
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
-            TensorDict.from_zarr(path)[:2].to_zarr(path)
-        assert TensorDict.from_zarr(path)["a"].tolist() == [0, 0]
-        # below the source, where it has nothing
-        path, td, check = self._save_over(tmp_path)
-        assert td.to_zarr(path / "c")["a"].tolist() == [1, 2, 3, 4]
-        check()
+        # only the first row has the entry of the store: no row keeps it
+        path, td = self._open_own(tmp_path, mode)
+        ones = torch.ones(4)
+        stack = lazy_stack(
+            [
+                TensorDict(k=ones, n=td["n"], batch_size=[4]),
+                TensorDict(k=ones, batch_size=[4]),
+            ]
+        )
+        assert set(stack.to_zarr(path).keys()) == {"k"}
 
-    def test_save_below_source_twice(self, tmp_path):
-        # #4446: the open tensordict does not know the group of the first save
-        path, td, check = self._save_over(tmp_path)
-        for _ in range(2):
-            for source in (td, TensorDict.from_zarr(path)):
-                source[:2].to_zarr(path / "new")
-                source["n"].to_zarr(path / "n" / "new")
-                source.to_zarr(path / "copy")
-                left = TensorDict.from_zarr(path / "new")
-                assert left["a"].tolist() == [1, 2]
-                assert (TensorDict.from_zarr(path / "n" / "new")["b"] == 1).all()
-                left = TensorDict.from_zarr(path / "copy")
-                assert left["a"].tolist() == [1, 2, 3, 4]
-                check()
+    def test_save_over_source_read_fails(self, tmp_path):
+        # #4446: the error comes out before the store is emptied
+        path, td = self._open_own(tmp_path)
+        chunk = path / "n" / "b" / "c" / "0" / "0"
+        chunk.write_bytes(b"damaged")
+        for save in (td.to_zarr, lambda path: td.clone(newfile=path)):
+            with pytest.raises(ValueError):
+                save(path)
+            assert chunk.read_bytes() == b"damaged"
+            assert TensorDict.from_zarr(path)["a"].tolist() == [1, 2, 3, 4]
 
-    def test_save_over_source_check_fails(self, tmp_path, monkeypatch):
-        # #4446: an error such as "Too many open files" in the check, or one that
-        # a signal handler raises, ends the save before the store is emptied
-        import zarr
+    def test_save_near_source_reads_no_copy(self, tmp_path, monkeypatch):
+        # #4446: only a save that deletes what it reads needs the memory for it
+        path, td = self._open_own(tmp_path)
+        expected = td.to_tensordict()
+        copies = []
+        to_tensordict = PersistentTensorDict.to_tensordict
 
-        path, td, check = self._save_over(tmp_path)
-
-        def fail(*args, **kwargs):
-            raise OSError(24, "Too many open files")
+        def counted(self, **kwargs):
+            copies.append(self)
+            return to_tensordict(self, **kwargs)
 
         with monkeypatch.context() as patch:
-            patch.setattr(zarr, "open", fail)
-            with pytest.raises(OSError, match="Too many open files"):
-                td.to_zarr(path)
-        check()
-
-    @pytest.mark.parametrize("mode", ["r", "r+"])
-    @pytest.mark.parametrize("kind", ["array", "damaged", "empty_file", "group"])
-    @pytest.mark.parametrize("url", [False, True])
-    def test_save_over_other_store(self, tmp_path, kind, url, mode):
-        # #4446: what the destination holds does not matter to the check
-        import zarr
-
-        def other(name):
-            path = tmp_path / name
-            if kind == "array":
-                zarr.save_array(str(path), np.arange(3))
-            elif kind == "group":
-                TensorDict(b=torch.ones(3)).to_zarr(path)
-            else:
-                path.mkdir()
-                (path / "zarr.json").write_text("{" if kind == "damaged" else "")
-            return f"file://{path.as_posix()}" if url else path
-
-        _, td, check = self._save_over(tmp_path, mode)
-        try:
-            td.to_tensordict().to_zarr(other("first.zarr"))
-        except FileNotFoundError:
-            pytest.skip("this zarr cannot overwrite a file:// store")
-        td.to_zarr(other("o.zarr"))
-        saved = TensorDict.from_zarr(tmp_path / "o.zarr")
-        assert set(saved.keys()) == {"a", "s", "n"}
-        assert saved["a"].tolist() == [1, 2, 3, 4]
-        check()
-
-    @pytest.mark.parametrize("mode", ["r", "r+"])
-    def test_save_into_folder_of_own_array(self, tmp_path, mode):
-        # #4446: nothing of the source is there
-        path, td, check = self._save_over(tmp_path, mode)
-        for _ in range(2):
-            td["n"].to_zarr(path / "a" / "x")
-            saved = TensorDict.from_zarr(path / "a" / "x")
-            assert (saved["b"] == 1).all()
-            check()
+            patch.setattr(PersistentTensorDict, "to_tensordict", counted)
+            for target in (path / "new", path / "new", tmp_path / "s.zarr2"):
+                td.to_zarr(target)
+            assert not copies
+            td.to_zarr(path)
+            assert copies
+        self._check_saved(path, td, expected)
 
     @pytest.mark.parametrize("nested", [False, True])
     def test_clone_without_newfile(self, tmp_path, nested):

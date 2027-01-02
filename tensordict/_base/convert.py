@@ -3427,8 +3427,7 @@ class _Conversion:
         """Writes the tensordict to a new HDF5 file and returns a tensordict backed by it.
 
         Each leaf becomes a dataset of the file, and each nested tensordict a
-        group. An existing file at ``filename`` is overwritten, but a file that
-        the tensordict itself reads from raises an error. The returned
+        group. An existing file at ``filename`` is overwritten. The returned
         tensordict keeps the batch size and the names of the batch dimensions,
         and the file stores them in the attributes of each group. Requires
         ``h5py``. :meth:`~.from_h5` opens the file again and restores them
@@ -3483,12 +3482,15 @@ class _Conversion:
         """Writes the tensordict to a new zarr store and returns a tensordict backed by it.
 
         Each leaf becomes an array of the store, and each nested tensordict a
-        group. An existing store at ``filename`` is overwritten, but a store
-        that the tensordict itself reads from raises an error. The batch
+        group. An existing store at ``filename`` is overwritten. The batch
         size and the names of the batch dimensions are saved in the store
         attributes, so that :meth:`~.from_zarr` restores them, except some
         names of nested tensordicts: see its note. Requires ``zarr>=3.1.1``.
         See :ref:`saving`.
+
+        A tensordict that reads from the store at ``filename`` is read into
+        memory first, so it must fit there. If such a save is interrupted, the
+        data that it has not written yet is lost.
 
         For a lazy stack, only the keys that :meth:`~.keys` lists, the keys
         that every stacked tensordict has, are written: the other keys are
