@@ -4984,11 +4984,11 @@ class TestZarrInterop:
         self._check_saved(path, td, expected)
 
     @pytest.mark.parametrize("group, mode", [("", "r+"), ("n", "r")])
-    @pytest.mark.parametrize("save", ["to_zarr", "clone"])
+    @pytest.mark.parametrize("save", ["to_zarr", "clone", "StorePath"])
     def test_save_below_source_ends(self, tmp_path, monkeypatch, group, mode, save):
         # #4446: if td lists its entries from the store, it also lists the new
         # group, which was copied into itself again and again
-        from zarr.storage import LocalStore
+        from zarr.storage import LocalStore, StorePath
 
         path, _ = self._open_own(tmp_path)
         td = TensorDict.from_zarr(path / group, mode=mode)
@@ -5003,7 +5003,13 @@ class TestZarrInterop:
             return write(self, *args, **kwargs)
 
         monkeypatch.setattr(LocalStore, "set", limited)
-        out = td.to_zarr(target) if save == "to_zarr" else td.clone(newfile=target)
+        if save == "to_zarr":
+            out = td.to_zarr(target)
+        elif save == "clone":
+            out = td.clone(newfile=target)
+        else:  # zarr makes the group "q" too
+            target = path / group / "q" / "new"
+            out = td.to_zarr(StorePath(LocalStore(path), f"{group}/q/new"))
         self._check_saved(target, out, expected)
 
     def test_save_over_remote_source(self, tmp_path, monkeypatch):

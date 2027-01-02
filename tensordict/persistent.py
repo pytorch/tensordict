@@ -574,6 +574,7 @@ def _zarr_place(store) -> tuple[str, ...]:
 def _changes_source(td, filename) -> bool:
     """Whether a save to the zarr store ``filename`` deletes, or adds to, what it still has to read from ``td`` (#4446)."""
     from zarr.core.sync import sync
+    from zarr.storage import StorePath
 
     target, source = _zarr_place(filename), _zarr_place(td.file.store_path)
     if target[: len(source)] != source[: len(target)]:
@@ -583,6 +584,8 @@ def _changes_source(td, filename) -> bool:
         if td.file.metadata.consolidated_metadata is None:
             # td lists what stands in the store now, so also a new group in one
             # of its own: the save would copy it into itself, without end
+            if isinstance(filename, StorePath):
+                return True  # zarr also makes the groups above it
             below = below[:-1]
         return "/".join(below) in td.file
     return not sync(td.file.store_path.is_empty())  # deleted before
