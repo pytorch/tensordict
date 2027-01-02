@@ -16,6 +16,7 @@ import tempfile
 import warnings
 import weakref
 from collections import defaultdict
+from collections.abc import MutableMapping
 from functools import cache
 from itertools import chain
 from numbers import Number
@@ -561,8 +562,9 @@ def _zarr_place(store) -> tuple[str, ...]:
     store = getattr(store, "_store_dict", store)  # of a MemoryStore
     if isinstance(store, dict):
         return Path(str(id(store)), path).parts
-    # a zip file, and a store that fsspec opens, have a path
-    name = "root" if isinstance(store, LocalStore) else "path"
+    # a zip file, and a store that fsspec opens, have a path. An FSMap of
+    # fsspec, which is a mapping, has a root
+    name = "root" if isinstance(store, (LocalStore, MutableMapping)) else "path"
     scheme, _, root = str(getattr(store, name, store)).rpartition("://")
     scheme = getattr(getattr(store, "fs", None), "protocol", scheme)
     if scheme not in ("", "file", "local", ("file", "local")):
@@ -2005,6 +2007,7 @@ class _ZarrBackend(_PersistentBackend):
     def create_group(self, file, key, metadata=None) -> None:
         # the metadata is written with the group so that its zarr.json is
         # written once: an append-only store (e.g. ZipStore) cannot replace it
+        self._check_parents(file, key)
         file.create_group(key, attributes=_zarr_metadata_attributes(metadata))
         self._after_structural_change(file)
 
@@ -2084,8 +2087,24 @@ class _ZarrBackend(_PersistentBackend):
         except NotImplementedError:
             pass
         # zarr-python does not implement Group.move yet: copy then delete.
-        self._copy_node(file, new_key, file[old_key])
+        node = file[old_key]
+        # the copy of an array raises if the node right above it is an array
+        above = self.is_array(node) and new_key.rpartition("/")[0]
+        if "\\" in new_key and not (above and self.is_array(file.get(above))):
+            above = ""  # zarr reads a backslash as "/": check each part
+        self._check_parents(file, above or new_key, old_key)
+        self._copy_node(file, new_key, node)
         self.delete(file, old_key)
+
+    def _check_parents(self, file, path, sibling="") -> None:
+        # zarr 3.1.1 and 3.1.2 create a node below an array, which hides it (#4457)
+        path, sibling = (p.replace("\\", "/").rstrip("/") for p in (path, sibling))
+        while "/" in path and not file.read_only:
+            path = path.rpartition("/")[0]
+            if sibling.startswith(f"{path}/"):
+                return  # a node that exists is already there
+            if self.is_array(file.get(path)):
+                raise ValueError(f"Cannot write below {path}: it is an array.")
 
     def _copy_node(self, file, new_key, node) -> None:
         if self.is_array(node):
