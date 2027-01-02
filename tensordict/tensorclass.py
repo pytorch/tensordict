@@ -17,7 +17,6 @@ import functools
 import hashlib
 import inspect
 import json
-import multiprocessing.connection
 import multiprocessing.managers
 import multiprocessing.sharedctypes
 import numbers
@@ -10126,12 +10125,12 @@ def _finish_cut_request(connection) -> None:
     if os.name != "nt" and not connection.closed:
         try:
             with socket.socket(fileno=os.dup(connection.fileno())) as sender:
+                # not the timeout of socket.setdefaulttimeout()
+                sender.settimeout(None)
                 sender.shutdown(socket.SHUT_WR)
-                # the answer, which the process sends once it is done, or the end, if
-                # it got no whole request. Not both: after the answer, the end
-                # sometimes never comes on macOS
-                while not multiprocessing.connection.wait([sender], 1):
-                    sender.shutdown(socket.SHUT_WR)
+                # the answer, or the end if there is none. Not both: after the
+                # answer, the end sometimes never comes on macOS
+                sender.recv(1)
         except OSError as err:
             if err.errno is None:
                 # not one of the connection: a signal handler raised it
