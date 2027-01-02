@@ -730,14 +730,19 @@ class TestTensorDictStore:
             td.close()
 
     @pytest.mark.parametrize(
-        "index", [0, slice(0, 2), torch.tensor([0, 2]), slice(0, 0)]
+        "batch_size,index",
+        [
+            ([3], 0),
+            ([3], slice(0, 2)),
+            ([3], torch.tensor([0, 2])),
+            ([3], slice(0, 0)),
+            ([0], slice(None)),
+            ([2, 3], 0),
+        ],
     )
-    @pytest.mark.parametrize("batch_size", [[3], [0]])
     def test_zero_numel_indexed_write(self, store_kwargs, batch_size, index):
         # #4365: an indexed write of a new entry without elements registered a
         # key whose reads raise a KeyError
-        if batch_size == [0]:
-            index = slice(None)
         td = TensorDictStore(batch_size=batch_size, **store_kwargs)
         try:
             shape = torch.zeros(batch_size)[index].shape
@@ -750,6 +755,24 @@ class TestTensorDictStore:
                         assert result.dtype == torch.int32
             finally:
                 fresh.close()
+        finally:
+            td.clear_redis()
+            td.close()
+
+    @pytest.mark.parametrize(
+        "batch_size,index,shape",
+        [([3], torch.tensor([[0, 1]]), (1, 2, 0)), ([2, 3], 0, (0,))],
+    )
+    def test_zero_numel_wrong_shape(self, store_kwargs, batch_size, index, shape):
+        # #4365: the store gives these entries a wrong shape. They stay
+        # unreadable, and the rest of the store can still be read.
+        td = TensorDictStore(batch_size=batch_size, **store_kwargs)
+        try:
+            td[0] = {"right": torch.zeros(*batch_size[1:], 0)}
+            td[index] = {"wrong": torch.zeros(shape)}
+            assert set(td.to_tensordict().keys()) == {"right"}
+            with pytest.raises(KeyError, match="wrong"):
+                td["wrong"]
         finally:
             td.clear_redis()
             td.close()
@@ -3780,7 +3803,7 @@ class TestLazyStackedTensorDictStore:
     @pytest.mark.parametrize("shape", [(0,), (2, 0)])
     def test_element_new_zero_numel(self, store_stack, store_kwargs, shape):
         # #4365: a new key without elements, written to one element, raised a
-        # ResponseError and left a key that no read could find
+        # ResponseError although it created the entry
         store_td, tds, lazy_td = store_stack
         store_td[1]["z"] = torch.zeros(4, *shape)
         fresh = LazyStackedTensorDictStore.from_store(

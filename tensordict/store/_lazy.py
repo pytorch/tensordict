@@ -1244,7 +1244,7 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
             row_bytes = len(raw_bytes)
 
             pipe = self._client.pipeline()
-            # Ensure the full blob is allocated
+            # Ensure the full blob is allocated, if it has any bytes
             if row_bytes:
                 pipe.eval(
                     _LUA_ALLOCATE,
@@ -1252,9 +1252,6 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
                     self._data_key(key_path),
                     self._count * row_bytes - 1,
                 )
-            else:
-                # reads find the entry by this key; nx: never over data
-                pipe.set(self._data_key(key_path), b"", nx=True)
             # Write the element at the right offset (zero-fill for other elements)
             pipe.setrange(self._data_key(key_path), pos * row_bytes, raw_bytes)
             pipe.hset(
