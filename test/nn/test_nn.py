@@ -5286,6 +5286,93 @@ class TestTDSequence:
             assert len(calls) == 1
         torch.testing.assert_close(policy.get_dist(data.copy()).loc, 3 * data["x"])
 
+    @pytest.mark.parametrize("weight", [1.0, 3.0], ids=["same", "changed"])
+    @pytest.mark.parametrize("method", ["get_dist", "log_prob"])
+    def test_probtdseq_nested_last_compiled(self, method, weight):
+        # #4307: compiled get_dist and log_prob read the parameters stored in the
+        # input, with the old weights and without a gradient for the network
+        net = nn.Linear(1, 1, bias=False)
+        nn.init.constant_(net.weight, weight)
+        policy = self._nested_last_policy(net)
+
+        def call(data):
+            out = getattr(policy, method)(data)
+            return out.loc if method == "get_dist" else out
+
+        torch._dynamo.reset()
+        results = []
+        for fn in (call, torch.compile(call, backend="eager", fullgraph=True)):
+            data = self._stale_input()
+            out = fn(data)
+            (grad,) = torch.autograd.grad(out.sum(), net.weight)
+            results.append((out, grad, data.detach().to_dict()))
+            torch.testing.assert_close(data["loc"], weight * data["x"])
+        torch.testing.assert_close(results[1], results[0])
+
+    @pytest.mark.parametrize(
+        "override",
+        [
+            "outer.get_dist_params",
+            "outer.build_dist_from_params",
+            "outer._last_module",
+            "inner.get_dist",
+            "inner.get_dist_params",
+            "inner.build_dist_from_params",
+        ],
+    )
+    def test_probtdseq_nested_last_compiled_keeps_overrides(self, override):
+        # #4307: with an override of a method that get_dist relies on, compiled
+        # get_dist and log_prob call it as eager code does
+        position, name = override.split(".")
+
+        def method(self, tensordict, *args, **kwargs):
+            base = getattr(ProbabilisticTensorDictSequential, name)
+            out = base(self, tensordict, *args, **kwargs)
+            if name != "get_dist_params":
+                return Normal(out.loc + 100, out.scale)
+            if "loc" in out.keys():
+                out["loc"] = out["loc"] + 100
+            return out
+
+        if name == "_last_module":
+            method = property(lambda self: self.module[-1])
+        cls = type("Seq", (ProbabilisticTensorDictSequential,), {name: method})
+        net = nn.Linear(1, 1, bias=False)
+        nn.init.constant_(net.weight, 3.0)
+        policy = self._nested_last_policy(net, **{f"{position}_cls": cls})
+
+        def call(data):
+            return policy.get_dist(data.copy()).loc, policy.log_prob(data.copy())
+
+        torch._dynamo.reset()
+        compiled = torch.compile(call, backend="eager", fullgraph=True)
+        data = self._stale_input()
+        torch.testing.assert_close(compiled(data), call(data))
+
+    @pytest.mark.parametrize("pattern", ["flat", "nested", "head_in_model"])
+    def test_probtdseq_compiled_runs_each_module_once(self, pattern):
+        # #4307: compiled code runs the network of a nested last sequence once per
+        # call, and not again where the model before it holds that sequence
+        calls = []
+
+        def net(obs):
+            calls.append(1)
+            return 3 * obs
+
+        pre = TensorDictModule(lambda x: x, ["x"], ["obs"])
+        actor = self._nested_last_policy(net)[1]
+        modules = {
+            "flat": (pre, *actor.module),
+            "nested": (pre, actor),
+            "head_in_model": (TensorDictSequential(pre, actor), actor),
+        }[pattern]
+        policy = ProbabilisticTensorDictSequential(*modules)
+        torch._dynamo.reset()
+        for method in (policy.get_dist, policy.log_prob):
+            calls.clear()
+            torch.compile(method, backend="eager")(self._stale_input())
+            assert len(calls) == 1
+
     @pytest.mark.parametrize("nested", [False, True])
     @pytest.mark.parametrize("lazy", [False, True])
     @pytest.mark.parametrize("interaction", [None, "random"])
