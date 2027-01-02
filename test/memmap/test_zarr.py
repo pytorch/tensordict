@@ -4983,6 +4983,46 @@ class TestZarrInterop:
             assert copies
         self._check_saved(path, td, expected)
 
+    @pytest.mark.parametrize("group, mode", [("", "r+"), ("n", "r")])
+    @pytest.mark.parametrize("save", ["to_zarr", "clone"])
+    def test_save_below_source_ends(self, tmp_path, monkeypatch, group, mode, save):
+        # #4446: if td lists its entries from the store, it also lists the new
+        # group, which was copied into itself again and again
+        from zarr.storage import LocalStore
+
+        path, _ = self._open_own(tmp_path)
+        td = TensorDict.from_zarr(path / group, mode=mode)
+        expected = td.to_tensordict()
+        target = path / group / "new"
+        writes = []
+        write = LocalStore.set
+
+        def limited(self, *args, **kwargs):
+            writes.append(args)
+            assert len(writes) < 100, "the save does not end"
+            return write(self, *args, **kwargs)
+
+        monkeypatch.setattr(LocalStore, "set", limited)
+        out = td.to_zarr(target) if save == "to_zarr" else td.clone(newfile=target)
+        self._check_saved(target, out, expected)
+
+    def test_save_over_remote_source(self, tmp_path, monkeypatch):
+        # #4446: a local folder with the name of the remote one is another store
+        fsspec = pytest.importorskip("fsspec")
+        monkeypatch.chdir(tmp_path)
+        url = "memory://bucket-4446/s.zarr"
+        try:
+            TensorDict(a=torch.arange(1, 5), batch_size=[4]).to_zarr(url)
+            td = TensorDict.from_zarr(url)
+            expected = td.to_tensordict()
+            with monkeypatch.context() as patch:
+                patch.setattr(PersistentTensorDict, "to_tensordict", None)
+                td.to_zarr("bucket-4446/s.zarr")
+            for target in ("bucket-4446/s.zarr", url):
+                self._check_saved(target, td.to_zarr(target), expected)
+        finally:
+            fsspec.filesystem("memory").rm("bucket-4446", recursive=True)
+
     @pytest.mark.parametrize("nested", [False, True])
     def test_clone_without_newfile(self, tmp_path, nested):
         # #3933: clone() with no destination copies to a temporary store

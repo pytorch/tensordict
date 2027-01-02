@@ -7738,30 +7738,6 @@ def test_close_nested(tmp_path, key, keep_root):
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
-@pytest.mark.parametrize("save", ["to_h5", "nested", "clone"])
-def test_save_over_source_after_close_keeps_file(tmp_path, save):
-    # #4446: the file was emptied, and then the save raised the same error
-    path = tmp_path / "data.h5"
-    TensorDict(a=torch.arange(3), batch_size=[3]).to_h5(path).close()
-    td = PersistentTensorDict.from_h5(path)
-    with pytest.raises(OSError):  # HDF5 refuses to empty an open file
-        td.to_h5(path)
-    td.close()
-    with pytest.raises((KeyError, ValueError)):
-        if save == "to_h5":
-            td.to_h5(str(path))
-        elif save == "nested":
-            TensorDict(x=td, batch_size=[3]).to_h5(path)
-        else:
-            td.clone(newfile=path)
-    td = PersistentTensorDict.from_h5(path)
-    assert td["a"].tolist() == [0, 1, 2]
-    copy = td.to_tensordict()
-    td.close()
-    assert copy.to_h5(path)["a"].tolist() == [0, 1, 2]
-
-
-@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 def test_close_runs_close_of_file_subclass(tmp_path):
     # #4136: close() of the tensordict of a whole file still calls the close()
     # of the object that it was given

@@ -8,7 +8,6 @@
 from __future__ import annotations
 
 import importlib
-import io
 import json
 import math
 import os
@@ -41,7 +40,6 @@ from tensordict._td import (
 )
 from tensordict._td_memmap import (
     _format_metadata,
-    _is_same_folder,
     _TOP_LEVEL_SAVE,
     _warn_if_reserved_entry_name,
 )
@@ -201,10 +199,6 @@ class _PersistentBackend:
         raise NotImplementedError
 
     def open_new_file(self, filename, metadata: dict | None = None):
-        raise NotImplementedError
-
-    def empties_source(self, td, filename) -> bool:
-        """Whether :meth:`open_new_file` deletes what ``td``, a file of this backend, reads (#4446)."""
         raise NotImplementedError
 
     def new_temp_filename(self) -> str:
@@ -569,8 +563,29 @@ def _zarr_place(store) -> tuple[str, ...]:
         return Path(str(id(store)), path).parts
     # a zip file, and a store that fsspec opens, have a path
     name = "root" if isinstance(store, LocalStore) else "path"
-    root = str(getattr(store, name, store)).rpartition("://")[2]
+    scheme, _, root = str(getattr(store, name, store)).rpartition("://")
+    scheme = getattr(getattr(store, "fs", None), "protocol", scheme)
+    if scheme not in ("", "file", "local", ("file", "local")):
+        # a remote store: a relative path, which no local folder has
+        return Path(root.strip("/"), path).parts
     return Path(os.path.realpath(Path(root, path))).parts
+
+
+def _changes_source(td, filename) -> bool:
+    """Whether a save to the zarr store ``filename`` deletes, or adds to, what it still has to read from ``td`` (#4446)."""
+    from zarr.core.sync import sync
+
+    target, source = _zarr_place(filename), _zarr_place(td.file.store_path)
+    if target[: len(source)] != source[: len(target)]:
+        return False
+    below = target[len(source) :]
+    if below:
+        if td.file.metadata.consolidated_metadata is None:
+            # td lists what stands in the store now, so also a new group in one
+            # of its own: the save would copy it into itself, without end
+            below = below[:-1]
+        return "/".join(below) in td.file
+    return not sync(td.file.store_path.is_empty())  # deleted before
 
 
 def _cached_nested(nested):
@@ -600,7 +615,6 @@ class _H5Backend(_PersistentBackend):
     """h5py storage dialect."""
 
     name = "h5"
-    memory_file = io.BytesIO
     # #4116: on Python 3.10 and 3.11, h5py can garble the text of an error, or
     # raise a UnicodeDecodeError instead of it (h5py/h5py#3070)
     missing_errors = (KeyError, UnicodeDecodeError)
@@ -635,10 +649,6 @@ class _H5Backend(_PersistentBackend):
         import h5py
 
         return h5py.File(filename, "w", locking=self.locking)
-
-    def empties_source(self, td, filename) -> bool:
-        # HDF5 refuses to empty an open file
-        return not td.file and _is_same_folder(str(td.filename), str(filename))
 
     def close(self, file) -> None:
         if not hasattr(file, "close"):
@@ -1422,7 +1432,6 @@ class _ZarrBackend(_PersistentBackend):
     """
 
     name = "zarr"
-    memory_file = dict
 
     def __init__(self, locking=None):
         super().__init__(locking=locking)
@@ -1492,16 +1501,6 @@ class _ZarrBackend(_PersistentBackend):
             use_consolidated=False,
             attributes=_zarr_metadata_attributes(metadata),
         )
-
-    def empties_source(self, td, filename) -> bool:
-        from zarr.core.sync import sync
-
-        target, source = _zarr_place(filename), _zarr_place(td.file.store_path)
-        if target[: len(source)] != source[: len(target)]:
-            return False
-        if len(target) > len(source):
-            return "/".join(target[len(source) :]) in td.file
-        return not sync(td.file.store_path.is_empty())  # deleted before
 
     def finalize(self, file) -> None:
         """Consolidates the store metadata once a bulk write is complete."""
@@ -2648,10 +2647,11 @@ class PersistentTensorDict(
             # raises before an existing file is emptied (#4090)
             for key in _nul_keys(source):
                 opener.path(key, new=True)
-        # once for each file, however many of its rows a stack holds
-        files = {id(td): td for td in _files_in(source) if td.backend == backend}
-        if any(opener.empties_source(td, filename) for td in files.values()):
-            # the new file deletes what the source reads: read it first
+        if (
+            backend == "zarr"
+            and _td_base._FILES_OPENED
+            and any(_changes_source(td, filename) for td in _zarr_files_in(source))
+        ):
             source = values = source.to_tensordict()
         file = opener.open_new_file(filename, metadata)
 
@@ -4315,10 +4315,8 @@ class PersistentTensorDict(
                     "with a new PersistentTensorDict instance."
                 )
                 newfile = self._backend.new_temp_filename()
-            if self._backend.empties_source(self, newfile):
-                # the new file deletes what self reads: read it first
-                copy = self._clone(newfile=self._backend.memory_file())
-                return copy._clone(newfile=newfile)
+            if self.backend == "zarr" and _changes_source(self, newfile):
+                return self._clone(newfile={})._clone(newfile=newfile)
             f_dest = self._backend.open_new_file(newfile)
             f_src = self.file
             # is_leaf=_is_leaf_nontensor ensures non-tensor entries are copied too
@@ -4526,24 +4524,30 @@ def _nul_keys(td: TensorDictBase) -> list[tuple[str, ...]]:
     return []
 
 
-def _files_in(td: TensorDictBase) -> list[PersistentTensorDict]:
-    """The h5 and zarr tensordicts that ``td`` is, is a view of, or holds. No file is read."""
-    td = _unwrap_params(td)
-    if isinstance(td, TensorDict):
-        held = td._tensordict.values()
-    elif isinstance(td, PersistentTensorDict):
-        return [td]
-    else:  # a lazy stack or a view
-        held = getattr(td, "tensordicts", None) or [getattr(td, "_source", None)]
-    return [
-        file
-        for value in held
-        # the first test only saves time
-        if type(value) is not Tensor
-        and is_tensor_collection(value)
-        and not _pass_through(value)
-        for file in _files_in(value)
-    ]
+def _zarr_files_in(td: TensorDictBase) -> list[PersistentTensorDict]:
+    """The zarr tensordicts that ``td`` is, is a view of, or holds, each once. No file is read."""
+    files, todo = {}, [td]
+    while todo:
+        td = todo.pop()
+        if type(td) is not TensorDict:
+            td = _unwrap_params(td)
+        if isinstance(td, TensorDict):
+            held = td._tensordict.values()
+        elif isinstance(td, PersistentTensorDict):
+            if td.backend == "zarr":
+                files[id(td)] = td
+            continue
+        else:  # a lazy stack or a view
+            held = getattr(td, "tensordicts", None) or [getattr(td, "_source", None)]
+        for value in held:
+            cls = type(value)
+            # the tests of the class only save time
+            if cls is not Tensor and (
+                cls is TensorDict
+                or (is_tensor_collection(value) and not _pass_through(value))
+            ):
+                todo.append(value)
+    return list(files.values())
 
 
 def _leaf_keys(value, prefix=()):
