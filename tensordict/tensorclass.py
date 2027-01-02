@@ -9347,6 +9347,19 @@ class NonTensorStack(LazyStackedTensorDict):
             stack_dim=0, device=self.device, batch_size=shape[1:]
         )
 
+    def _compare_no_rows(self, other: Any, op: str) -> Any:
+        # No member gives a result to stack: return the type that ``op`` gives
+        # with rows. <, <=, > and >= don't compare the values, but keep them.
+        keyless = TensorDict(batch_size=self.batch_size, device=self.device)
+        by_value = is_non_tensor(other)
+        if _is_tensor_collection(type(other)) and not by_value:
+            getattr(keyless, op)(other)  # a KeyError if other has keys
+        if op not in ("__eq__", "__ne__", "__or__", "__xor__"):
+            return self._reshape_empty(self.batch_size)
+        if by_value:
+            return torch.zeros(self.batch_size, dtype=torch.bool, device=self.device)
+        return keyless
+
     def _memmap_(
         self,
         *,
