@@ -4881,32 +4881,28 @@ class TestZarrInterop:
             td = TensorDict.from_zarr(store, mode=mode)
             self._check_saved(target(store), td.to_zarr(target(store)), expected)
 
-    @pytest.mark.parametrize("mode", ["r", "r+"])
-    def test_save_over_source_zeros_and_empty(self, tmp_path, mode):
+    def test_save_over_source_zeros_and_empty(self, tmp_path):
         # #4446: with mode="r", these saves were right before
         path = tmp_path / "s.zarr"
-        for data in (
-            TensorDict(batch_size=[3]),
-            TensorDict(n=TensorDict(batch_size=[3]), batch_size=[3]),
-            TensorDict(a=torch.ones(0, 2), batch_size=[0]),
-            TensorDict(a=torch.zeros(3, 2), batch_size=[3]),
-        ):
-            data.to_zarr(path)
-            TensorDict.from_zarr(path, mode=mode).to_zarr(path)
-            left = TensorDict.from_zarr(path)
-            assert left.batch_size == data.batch_size
-            assert set(left.keys()) == set(data.keys())
-            assert (left == data).all()
-        # only the first row has the entry of the store: no row keeps it
-        path, td = self._open_own(tmp_path, mode)
         ones = torch.ones(4)
-        stack = lazy_stack(
-            [
-                TensorDict(k=ones, n=td["n"], batch_size=[4]),
-                TensorDict(k=ones, batch_size=[4]),
-            ]
-        )
-        assert set(stack.to_zarr(path).keys()) == {"k"}
+        for mode in ("r", "r+"):
+            for data in (
+                TensorDict(batch_size=[3]),
+                TensorDict(n=TensorDict(batch_size=[3]), batch_size=[3]),
+                TensorDict(a=torch.ones(0, 2), batch_size=[0]),
+                TensorDict(a=torch.zeros(3, 2), batch_size=[3]),
+            ):
+                data.to_zarr(path)
+                TensorDict.from_zarr(path, mode=mode).to_zarr(path)
+                left = TensorDict.from_zarr(path)
+                assert left.batch_size == data.batch_size
+                assert set(left.keys()) == set(data.keys())
+                assert (left == data).all()
+            # only the first row has the entry of the store: no row keeps it
+            _, td = self._open_own(tmp_path, mode)
+            first = TensorDict(k=ones, n=td["n"], batch_size=[4])
+            stack = lazy_stack([first, TensorDict(k=ones, batch_size=[4])])
+            assert set(stack.to_zarr(path).keys()) == {"k"}
 
     def test_save_over_source_read_fails(self, tmp_path):
         # #4446: the error comes out before the store is emptied
