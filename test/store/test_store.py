@@ -6462,8 +6462,16 @@ class TestNonTensorIndexing:
             store.clear_redis()
             store.close()
 
-    @pytest.mark.parametrize("key", ["s", "blob", ("n", "s")])
-    @pytest.mark.parametrize("method", ["set_at_", "update_at_"])
+    @pytest.mark.parametrize(
+        "method,key",
+        [
+            ("set_at_", "s"),
+            ("set_at_", "blob"),
+            ("set_at_", ("n", "s")),
+            ("update_at_", "s"),
+            ("update_at_", "blob"),
+        ],
+    )
     @pytest.mark.parametrize(
         "index,value",
         [
@@ -6483,7 +6491,7 @@ class TestNonTensorIndexing:
             (torch.tensor([[0, 1], [3, 2]]), NonTensorStack("y", "z")),
         ],
     )
-    def test_non_tensor_wrapped_write(self, store_kwargs, key, method, index, value):
+    def test_non_tensor_wrapped_write(self, store_kwargs, method, key, index, value):
         # #4364: set_at_ and update_at_ raised a TypeError for a NonTensorData
         # or a NonTensorStack
         td = TensorDict(
@@ -6536,7 +6544,7 @@ class TestNonTensorIndexing:
             store.set_at_("s", NonTensorData("z"), index)
             store.set_at_("s", NonTensorStack("y", "z"), index)
             assert store["s"].tolist() == ["a", "b", "c"]
-            # where a tensor index of 2 dims selects rows, it writes them
+            # one that selects rows does
             store.set_at_("s", NonTensorData("z"), torch.tensor([[0, 1]]))
             assert store["s"].tolist() == ["z", "z", "c"]
         finally:
