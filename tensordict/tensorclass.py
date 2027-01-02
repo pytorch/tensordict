@@ -13,6 +13,7 @@ import contextvars
 import ctypes
 import dataclasses
 import difflib
+import errno
 import functools
 import hashlib
 import inspect
@@ -10127,10 +10128,17 @@ def _finish_cut_request(connection) -> None:
             with socket.socket(fileno=os.dup(connection.fileno())) as sender:
                 # not the timeout of socket.setdefaulttimeout()
                 sender.settimeout(None)
-                sender.shutdown(socket.SHUT_WR)
-                # the answer, and then the end, as no other request can come
-                while sender.recv(1 << 16):
-                    pass
+                # The answer, or the end if the request was not sent whole. A
+                # shutdown gives the end. But macOS can lose it if the process
+                # still reads, so first wait a moment
+                if not connection.poll(0.05):
+                    try:
+                        sender.shutdown(socket.SHUT_WR)
+                    except OSError as err:
+                        # macOS refuses a second one, after a wait was cut short
+                        if err.errno != errno.ENOTCONN:
+                            raise
+                    sender.recv(1)
         except OSError as err:
             if err.errno is None:
                 # not one of the connection: a signal handler raised it

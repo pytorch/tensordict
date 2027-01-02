@@ -54,6 +54,7 @@ from tensordict import (
     UnbatchedTensor,
 )
 from tensordict.tensorclass import (
+    _finish_cut_request,
     _update_shared_nontensor,
     MetaData,
     NonTensorData,
@@ -6761,6 +6762,50 @@ class TestNonTensorData:
             assert td["a"] == [1]
             assert td["b"] == {"k": 2}
             assert read == ([{"k": 2}] if meanwhile == "handler" else [])
+
+    @pytest.mark.skipif(
+        os.name == "nt", reason="a Windows pipe can't be closed in one direction only"
+    )
+    def test_shared_list_after_interrupted_wait(self):
+        # follow-up of #4432: the wait for a write that was cut short is cut short
+        # too. On macOS, the next wait ended at once, and the first write came last
+        class Slow:
+            def __reduce__(self):
+                return time.sleep, (1,)
+
+        def handler(*args):
+            raise TimeoutError("the wait is interrupted")
+
+        td = TensorDict(a=NonTensorData([0]), b=NonTensorData({"k": 2}))
+        td.share_memory_()
+        shared = td.get("a")._non_tensordict["data"]
+        old_handler = signal.signal(signal.SIGALRM, handler)
+        try:
+            with self._next_request_interrupted(td, KeyboardInterrupt):
+                with pytest.raises(KeyboardInterrupt, match="interrupted"):
+                    _update_shared_nontensor(shared, [Slow()])
+                signal.setitimer(signal.ITIMER_REAL, 0.3)
+                with pytest.raises(TimeoutError, match="the wait is interrupted"):
+                    td["b"]
+                _update_shared_nontensor(shared, [1])
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, old_handler)
+        time.sleep(1.5)
+        assert td["a"] == [1]
+        assert td["b"] == {"k": 2}
+
+    @pytest.mark.skipif(
+        os.name == "nt", reason="a Windows pipe can't be closed in one direction only"
+    )
+    def test_finish_cut_request_without_end(self):
+        # follow-up of #4432: after the answer, it also waited for the other process
+        # to close the connection. On macOS, this sometimes never came
+        ours, theirs = mp.Pipe()
+        theirs.send("an answer")
+        _finish_cut_request(ours)
+        assert ours.closed
+        theirs.close()
 
     def test_shared_list_and_dict_read_in_one_request(self, monkeypatch):
         # #4384: one request for each item took 2 ms for 100 items, and another
