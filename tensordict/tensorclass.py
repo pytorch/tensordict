@@ -10128,7 +10128,8 @@ def _finish_cut_request(connection) -> None:
             with socket.socket(fileno=os.dup(connection.fileno())) as sender:
                 sender.shutdown(socket.SHUT_WR)
                 # the answer, which the process sends once it is done, or the end, if
-                # it got no whole request. macOS can fail to wake a wait for the end
+                # it got no whole request. Not both: after the answer, the end
+                # sometimes never comes on macOS
                 while not multiprocessing.connection.wait([sender], 1):
                     sender.shutdown(socket.SHUT_WR)
         except OSError as err:

@@ -6768,7 +6768,7 @@ class TestNonTensorData:
     )
     def test_finish_cut_request_without_end(self):
         # follow-up of #4432: after the answer, it also waited for the other process
-        # to close the connection, and on macOS this wait could fail to end
+        # to close the connection. On macOS, this sometimes never came
         ours, theirs = mp.Pipe()
         theirs.send("an answer")
         _finish_cut_request(ours)
