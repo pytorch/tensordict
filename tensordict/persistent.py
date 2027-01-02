@@ -2028,7 +2028,7 @@ class _ZarrBackend(_PersistentBackend):
     def move(self, file, old_key, new_key) -> None:
         if self.contains(file, new_key):
             raise KeyError(f"key {new_key} already present in TensorDict.")
-        if not old_key.strip("/") and not file.read_only:
+        if not old_key.strip("/\\") and not file.read_only:
             # #4294: the path names the group itself, which the copy below
             # would copy into its own child, then delete. zarr raises first
             # where it finds no node, as before, else h5py's error:
@@ -3491,7 +3491,7 @@ class PersistentTensorDict(
             # the move after it would fail. h5 cannot move a path that ends in
             # ".", and zarr cannot write an array at one that ends in "/"
             if self.backend == "h5":
-                loses = loses or old_path.rpartition("/")[2] == "."
+                loses = loses or old_path.rstrip("/").rpartition("/")[2] == "."
             elif new_path.endswith("/"):
                 loses = loses or self._backend.is_array(self._get_array(old))
             if loses and not self._storage_is_read_only():
@@ -3543,8 +3543,12 @@ class PersistentTensorDict(
             old
             and len(new) > len(old)
             and new[: len(old)] == old
-            # the name beside it would be inside it: the next branch raises
-            and not old_path.endswith(slash)
+            # the name beside a group that ends in "/" is inside it: the next
+            # branch raises. The backends refuse it for an array
+            and (
+                not old_path.endswith(slash)
+                or self._backend.is_array(self._get_array(old, None))
+            )
         ):
             # the backends cannot move a node inside itself: move it aside
             # first, as TensorDict pops the entry before it sets it

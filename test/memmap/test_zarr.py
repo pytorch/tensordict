@@ -3942,6 +3942,7 @@ class TestZarrWriteOps:
             # zarr reads a backslash as "/"
             (("n", "b"), "n\\b"),
             ("n", "n\\"),
+            ("\\", "q"),
         ],
         ids=repr,
     )
@@ -3951,7 +3952,7 @@ class TestZarrWriteOps:
             a=torch.zeros(3), n={"b": torch.ones(3)}, x=torch.ones(3), batch_size=[3]
         )
         ztd = td.to_zarr(tmp_path / "s.zarr")
-        with pytest.raises(KeyError, match="already present|into itself"):
+        with pytest.raises(KeyError, match="already present|into itself|not found"):
             ztd.rename_key_(old, new)
         reopened = PersistentTensorDict.from_zarr(tmp_path / "s.zarr", mode="r+")
         assert (reopened.to_tensordict() == td).all()
@@ -3960,6 +3961,16 @@ class TestZarrWriteOps:
         reopened.rename_key_("n", ("n", ""))
         reopened.rename_key_(("n", ""), "n")
         assert (reopened.to_tensordict() == td).all()
+
+    def test_rename_key_slash_array_below_itself(self, tmp_path):
+        # the error is zarr's own, and its type depends on the zarr version
+        td = TensorDict(a=torch.ones(3), batch_size=[3])
+        ztd = td.to_zarr(tmp_path / "s.zarr")
+        with pytest.raises((TypeError, ValueError)):
+            ztd.rename_key_("a/", ("a/", "y", "z"))
+        reopened = PersistentTensorDict.from_zarr(tmp_path / "s.zarr")
+        assert set(reopened.keys(True)) == {"a"}
+        assert (reopened["a"] == 1).all()
 
     def test_rename_clash_deep_renames_nothing(self, tmp_path):
         # #2979: a clash two levels down raises before any name is set, as on
