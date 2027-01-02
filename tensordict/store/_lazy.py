@@ -65,6 +65,7 @@ from tensordict.store._utils import (
     _decode_meta,
     _dtype_to_str,
     _is_scattered_index,
+    _LUA_ALLOCATE,
     _LUA_GETRANGES,
     _LUA_SETRANGES,
     _normalize_index,
@@ -1244,12 +1245,12 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
             row_bytes = len(raw_bytes)
 
             pipe = self._client.pipeline()
-            # Ensure the full blob is allocated. This comes first: the byte it
-            # writes is the last byte of the last element.
-            pipe.setrange(
+            # Ensure the full blob is allocated
+            pipe.eval(
+                _LUA_ALLOCATE,
+                1,
                 self._data_key(key_path),
                 self._count * row_bytes - 1,
-                b"\x00",
             )
             # Write the element at the right offset (zero-fill for other elements)
             pipe.setrange(self._data_key(key_path), pos * row_bytes, raw_bytes)
