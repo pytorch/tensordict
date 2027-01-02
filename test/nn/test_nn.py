@@ -5351,22 +5351,22 @@ class TestTDSequence:
 
     def test_probtdseq_nested_last_compiled_locked_input(self):
         # #4307: compiled code writes the output of the nested network into the
-        # input too, so it raises for a locked input as eager code does. A copy works.
+        # input too, so it raises for a locked input as eager code does. to_tensordict() helps.
         net = nn.Linear(1, 1, bias=False)
         nn.init.constant_(net.weight, 3.0)
         policy = ProbabilisticTensorDictSequential(self._nested_last_policy(net)[1])
         data = self._stale_input().set("obs", torch.ones(2, 1)).lock_()
         torch._dynamo.reset()
         for call in (policy.log_prob, torch.compile(policy.log_prob, backend="eager")):
+            result = call(data.to_tensordict())
+            torch.testing.assert_close(result, Normal(3.0, 1.0).log_prob(data["x"]))
+            (grad,) = torch.autograd.grad(result.sum(), net.weight)
+            assert grad.item() == -4.0
             with (
                 torch.no_grad(),
                 pytest.raises(RuntimeError, match="Cannot modify locked"),
             ):
                 call(data)
-            result = call(data.copy())
-            torch.testing.assert_close(result, Normal(3.0, 1.0).log_prob(data["x"]))
-            (grad,) = torch.autograd.grad(result.sum(), net.weight)
-            assert grad.item() == -4.0
         assert (data["loc"] == 1).all()
 
     @pytest.mark.parametrize("pattern", ["flat", "nested", "head_in_model"])
