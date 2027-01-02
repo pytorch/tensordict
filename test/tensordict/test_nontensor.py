@@ -620,6 +620,8 @@ class TestNonTensorData:
             assert result.all()
             # the result can be compared too
             assert (result == result).all()
+        # a stack alone against a number gives a tensordict without keys
+        assert op(empty.get("name"), 1).device == torch.device("cpu")
 
     def test_comparison_stack_no_rows_operands(self):
         # #4464: an operand that broadcasts, and the errors that rows give
