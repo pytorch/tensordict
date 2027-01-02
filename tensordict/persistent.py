@@ -507,29 +507,44 @@ def _bytes_array(value, ndim):
     return None
 
 
-def _reopen(open_with, mode):
-    """Opens for a copy a file that was opened with ``mode``; ``open_with`` opens it in a given mode.
+def _reopen(open_with, mode, filename):
+    """Opens ``filename`` for a copy, whose original was opened with ``mode``; ``open_with`` opens it in a given mode.
 
     ``"w"`` empties a file that exists, and ``"w-"`` and ``"x"`` refuse it: a
     copy opens the file with ``"r+"`` instead, which keeps what it holds
-    (#3606). When ``"r+"`` cannot open the file, ``mode`` decides what happens,
-    as it always did, except for ``"w"`` on a file that another process holds.
+    (#3606). When ``"r+"`` cannot open the file, ``"w-"`` and ``"x"`` decide
+    what happens, as they always did. ``"w"`` then creates the file only if
+    nothing is there: else the error of ``"r+"`` is raised, as a copy must not
+    delete data (#4444).
     """
     if mode in ("w", "w-", "x"):
         try:
             return open_with("r+")
-        except OSError as err:
-            # another process holds the file: "w" would empty it under that
-            # process before it failed on the same lock. Windows has no
-            # BlockingIOError for a locked file, only this text (#4100)
-            if mode == "w" and (
-                isinstance(err, BlockingIOError) or "unable to lock file" in str(err)
-            ):
-                raise
-        except Exception:
-            # not in this handler: what ``mode`` raises must not be chained to
-            # this error, and nothing may keep the failed open alive
+        except FileNotFoundError:
+            # also raised for a zarr folder that holds entries but no root
+            # metadata
             pass
+        except Exception as err:
+            # for "w-" and "x", not in this handler: what ``mode`` raises must
+            # not be chained to this error
+            if mode == "w":
+                if filename is not None and len(err.args) < 2:
+                    # such as h5py's "file signature not found"
+                    err.args = (f"{err} (file: {filename})",)
+                # the frames of the traceback would keep the failed open alive
+                raise err.with_traceback(None)
+        path = filename if isinstance(filename, bytes) else str(filename)
+        # "w-" refuses a link to a missing file, which "w" creates
+        if mode == "w" and (os.path.exists(path) or not os.path.islink(path)):
+            try:
+                return open_with("w-")
+            except (OSError, ValueError) as err:
+                # h5py and zarr have other errors than FileExistsError for a
+                # file that another thread has just made
+                if not isinstance(err, FileExistsError) and "exists" not in str(err):
+                    raise
+            # something is there
+            return open_with("r+")
     return open_with(mode)
 
 
@@ -1342,6 +1357,7 @@ class _H5Backend(_PersistentBackend):
         file = _reopen(
             lambda mode: h5py.File(state["filename"], mode=mode, locking=self.locking),
             state["mode"],
+            state["filename"],
         )
         if state["group_name"] != "/":
             file = file[state["group_name"]]
@@ -4278,6 +4294,7 @@ class PersistentTensorDict(
                     **self._dataset_kwargs,
                 ),
                 self.mode,
+                filename,
             )
             clone.mode = self.mode
             clone._backend.restores_metadata = self._backend.restores_metadata
