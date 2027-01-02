@@ -1072,6 +1072,72 @@ class TestNonTensorData:
         assert values == ["a", "b", "c"]
         assert stack.tolist() == ["a", "b", "c"]
 
+    # #4442: each row got all the rows, without an error
+    @pytest.mark.parametrize(
+        "old,key,rows",
+        [
+            ([["a", "b"], ["c", "d"]], slice(None), [["A", "B"], ["C", "D"]]),
+            # one row, and a batch whose last dim is not its number of rows
+            ([["a", "b", "c"], ["d", "e", "f"]], slice(1), [["A", "B", "C"]]),
+            ([["a", "b", "c"], ["d", "e", "f"]], slice(None), [["A"] * 3, ["B"] * 3]),
+            # a value can be a list
+            ([["a", "b"], ["c", "d"]], slice(None), [[["A"], ["B"]], [["C"], 1]]),
+            ([["a", "b"], ["c", "d"]], slice(None), [[["A"], ["B"]], [["C"], ["D"]]]),
+            ([[["a", "b"]] * 2] * 2, 0, [["A", "B"], ["C", "D"]]),
+            ([[["a", "b"]] * 2] * 2, slice(None), [[["A", "B"]] * 2, [["C", "D"]] * 2]),
+        ],
+    )
+    def test_linked_list_nested_rows(self, old, key, rows):
+        stack = NonTensorStack.from_list(old)
+        td = TensorDict(s=stack, batch_size=stack.batch_size)
+        values = td["s"]
+        values[key] = rows
+        expected = list(old)
+        expected[key] = rows
+        assert values.tolist() == td["s"].tolist() == expected
+        assert td.get("s").batch_size == td.batch_size
+        # five rows do not fit: the write raises, and changes nothing
+        with pytest.raises(RuntimeError):
+            values[key] = [["x"] * 5] * 5
+        assert values.tolist() == td["s"].tolist() == expected
+        if td.batch_dims == 3:
+            # a list with itself as a row is not written
+            with pytest.raises(RuntimeError, match="batch size"):
+                values[-1] = values
+            assert values.tolist() == td["s"].tolist() == expected
+        # a tuple is one value for each element, as before
+        values[:] = ("v", "w")
+        assert td[(-1,) * td.batch_dims]["s"] == ("v", "w")
+
+    @pytest.mark.parametrize(
+        "rows",
+        [
+            ["a", "b", "c"],
+            [["a", "b"], ["c", "d"]],
+            [["a", "b"], ["c", "d"], ["e", "f"]],
+        ],
+    )
+    def test_linked_list_written_into_itself(self, rows):
+        # #4442: the tensordict kept its order, and the list did not
+        stack = NonTensorStack.from_list(rows)
+        td = TensorDict(s=stack, batch_size=stack.batch_size)
+        values = td["s"]
+        values[::-1] = values
+        assert values.tolist() == td["s"].tolist() == rows[::-1]
+        # the list would get longer: the write raises, and changes nothing
+        with pytest.raises(RuntimeError):
+            values[:1] = values
+        assert values.tolist() == td["s"].tolist() == rows[::-1]
+
+    def test_linked_list_rows_without_elements(self):
+        # #4442: nothing to write, and the last dim is not known from the rows
+        stack = NonTensorStack.from_list([[["a", "b"]], [["c", "d"]]])[:, :0]
+        td = TensorDict(s=stack, batch_size=[2, 0, 2])
+        values = td["s"]
+        values[:] = [[], []]
+        assert values.tolist() == [[], []]
+        assert td.get("s").batch_size == td.batch_size
+
     @set_list_to_stack(True)
     @pytest.mark.parametrize(
         "rows,batch_size",
