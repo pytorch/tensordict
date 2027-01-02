@@ -611,7 +611,7 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
         entry goes from a single blob (``json`` / ``pickle``) to a
         ``json_array`` of length ``batch_size[0]``. The *tensor_items* are
         written with :meth:`_abatch_set_at` once the non-tensor values are
-        checked, so that a raise writes nothing.
+        checked, so that a bad value writes nothing on the first try.
         """
         if not items:
             return True
