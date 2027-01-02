@@ -5322,7 +5322,7 @@ class TestTDSequence:
     )
     def test_probtdseq_nested_last_compiled_keeps_overrides(self, override):
         # #4307: with an override of a method that get_dist relies on, compiled
-        # get_dist and log_prob call it as eager code does
+        # get_dist stays get_dist_params followed by build_dist_from_params
         position, name = override.split(".")
 
         def method(self, tensordict, *args, **kwargs):
@@ -5347,11 +5347,14 @@ class TestTDSequence:
         torch._dynamo.reset()
         compiled = torch.compile(call, backend="eager", fullgraph=True)
         data = self._stale_input()
-        torch.testing.assert_close(compiled(data), call(data))
+        dist = policy.build_dist_from_params(policy.get_dist_params(data.copy()))
+        expected = dist.loc, dist.log_prob(data["action"])
+        torch.testing.assert_close(compiled(data), expected)
 
     def test_probtdseq_nested_last_compiled_locked_input(self):
         # #4307: compiled code writes the output of the nested network into the
-        # input too, so it raises for a locked input as eager code does. to_tensordict() helps.
+        # input too, so it raises for a locked input as eager code does, and
+        # to_tensordict() makes an input that it can write to
         net = nn.Linear(1, 1, bias=False)
         nn.init.constant_(net.weight, 3.0)
         policy = ProbabilisticTensorDictSequential(self._nested_last_policy(net)[1])
