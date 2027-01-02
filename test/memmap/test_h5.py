@@ -2702,6 +2702,46 @@ class TestH5Serialization:
         reopened.close()
 
     @pytest.mark.parametrize(
+        "sub,old,new",
+        [
+            # two keys for one entry
+            (None, ("n", "b"), "n/b"),
+            (None, "a", "a/"),
+            # the new key holds the old one
+            (None, "n/b", "n"),
+            (None, ("n", "b"), "n/"),
+            # the old key holds the new one
+            (None, "n", "n/z"),
+            (None, "n/", ("n/", "z")),
+            (None, ("n/", "b"), "n/"),
+            # a key that h5 reads from the root of the file (#4327)
+            ("n", ("", "n"), "new"),
+            ("n", "/n", "new"),
+            ("n", ("", "n"), ""),
+            # "." names the group that it follows
+            ("n", ("b",), (".", "b")),
+            (None, "n", (".", "n", "b")),
+            (None, ("n", "."), "a"),
+        ],
+        ids=repr,
+    )
+    def test_rename_key_overlapping_paths_loses_nothing(self, tmp_path, sub, old, new):
+        # #4331: the keys do not show that one path is the other or lies in it:
+        # rename_key_ deleted the entry
+        td = TensorDict(a=torch.zeros(3), n={"b": torch.ones(3)}, batch_size=[3])
+        h5td = td.to_h5(tmp_path / "file.h5")
+        with pytest.raises(KeyError, match="already present|into itself"):
+            (h5td[sub] if sub else h5td).rename_key_(old, new)
+        h5td.close()
+        reopened = PersistentTensorDict.from_h5(tmp_path / "file.h5", mode="r+")
+        assert (reopened.to_tensordict() == td).all()
+        assert set(reopened.keys(True)) == set(td.keys(True))
+        # as before: the entry stays where it is
+        reopened.rename_key_("n", ("n", ""))
+        assert (reopened.to_tensordict() == td).all()
+        reopened.close()
+
+    @pytest.mark.parametrize(
         "key",
         [
             ("", "a"),
