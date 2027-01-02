@@ -85,4 +85,16 @@ jobs:
         # temporary, not to be merged
         eval "$(./conda/bin/conda shell.bash hook)"
         conda activate ./env
+        sysctl -n hw.ncpu
+        # alone, then with more processes than cores, then the test itself
         python .github/unittest/cut_request_probe.py
+        for i in 1 2 3 4 5 6 7 8; do python .github/unittest/cut_request_probe.py > "$TMPDIR/probe$i" 2>&1 & done
+        wait
+        cat "$TMPDIR"/probe*
+        for form in old new; do
+          [ "$form" = old ] && git show 48f26a084c:tensordict/tensorclass.py > tensordict/tensorclass.py
+          [ "$form" = new ] && git checkout HEAD -- tensordict/tensorclass.py
+          for i in $(seq 1 25); do
+            echo "$form, run $i: $(python -m pytest -q -p no:cacheprovider -n 6 --timeout 30 test/tensordict/test_nontensor.py -k 'interrupted or share_memory or shared' 2>&1 | grep -E '^FAILED|passed|recv' | tail -4 | tr '\n' ' ')"
+          done
+        done

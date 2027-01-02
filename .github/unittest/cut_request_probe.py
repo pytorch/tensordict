@@ -1,5 +1,6 @@
 """Temporary: how often does a wait for an interrupted request not end? Not to be merged."""
 
+import multiprocessing.connection
 import os
 import signal
 import socket
@@ -27,12 +28,18 @@ class Interrupted:
         raise KeyboardInterrupt
 
 
+got = []
+
+
 def old(connection):
+    got.clear()
     with socket.socket(fileno=os.dup(connection.fileno())) as sender:
         sender.settimeout(None)
         sender.shutdown(socket.SHUT_WR)
-        while sender.recv(1 << 16):
-            pass
+        while True:
+            got.append(len(sender.recv(1 << 16)))
+            if not got[-1]:
+                break
     connection.close()
 
 
@@ -56,7 +63,7 @@ if __name__ == "__main__":
         for name, finish in (("old", old), ("new", new), ("old", old), ("new", new)):
             tensorclass._finish_cut_request = finish
             hangs, wrong, slow, longest = 0, 0, 0, 0.0
-            for _ in range(2000):
+            for _ in range(1500):
                 td["a"]
                 local["connection"] = Interrupted(local["connection"], after)
                 try:
@@ -70,7 +77,12 @@ if __name__ == "__main__":
                     wrong += td["b"] != {"k": 2}
                 except TimeoutError:
                     hangs += 1
-                    local.pop("cut").close()
+                    cut = local.pop("cut")
+                    say(
+                        f"{name} HANG: received {got}, now readable:"
+                        f" {bool(multiprocessing.connection.wait([cut], 0))}"
+                    )
+                    cut.close()
                 signal.alarm(0)
                 took = time.monotonic() - start
                 slow += took > 0.5
