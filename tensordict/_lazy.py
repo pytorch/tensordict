@@ -5355,6 +5355,8 @@ class LazyStackedTensorDict(TensorDictBase):
                 self_expand.tensordicts, other.unbind(self_expand.stack_dim)
             ):
                 out.append(getattr(td0, op)(td1))
+            if not out and self._is_non_tensor and not self._is_vmapped:
+                return self_expand._compare_no_rows(other, op)
             result = LazyStackedTensorDict.lazy_stack(out, self_expand.stack_dim)
             if not is_dynamo_compiling() and self._vmap_mark is not None:
                 _copy_vmap_mark(self, result)
@@ -5375,6 +5377,8 @@ class LazyStackedTensorDict(TensorDictBase):
                 # A number, a 0-dim tensor or a tensor that only broadcasts
                 # against the members goes whole to each member
                 out = [getattr(td, op)(other) for td in self.tensordicts]
+            if not out and self._is_non_tensor and not self._is_vmapped:
+                return self._compare_no_rows(other, op)
             result = LazyStackedTensorDict.lazy_stack(out, self.stack_dim)
             if not is_dynamo_compiling() and self._vmap_mark is not None:
                 _copy_vmap_mark(self, result)
@@ -5902,6 +5906,15 @@ class LazyStackedTensorDict(TensorDictBase):
             ]
         else:
             tds = self.tensordicts
+        if not tds and not self._is_vmapped:
+            # no member to expand: the stack has none, or its only one is dropped
+            if self._is_non_tensor:
+                result = self._reshape_empty(shape)
+                result.names = names
+                return result
+            if self.tensordicts:
+                index = (slice(None),) * self.stack_dim + (slice(0),)
+                return self[index].expand(shape)
         stack_dim = len(shape) + self.stack_dim - self.ndimension()
         new_shape_tensordicts = [v for i, v in enumerate(shape) if i != stack_dim]
         tensordicts = [td.expand(new_shape_tensordicts) for td in tds]
