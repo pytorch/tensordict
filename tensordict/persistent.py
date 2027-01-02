@@ -3459,7 +3459,8 @@ class PersistentTensorDict(
         new = _unravel_key_to_tuple(new_key)
         old_path = self._process_key(old)
         new_path = self._process_key(new, new=True)
-        if any("/" in part or part in ("", ".") for part in old + new):
+        keys = old + new
+        if "/" in "".join(keys) or "" in keys or "." in keys:
             self._check_rename_paths(old, new, old_path, new_path)
         if (
             old

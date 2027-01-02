@@ -2727,7 +2727,7 @@ class TestH5Serialization:
         with pytest.raises(KeyError, match="already present|into itself"):
             (h5td[sub] if sub else h5td).rename_key_(old, new)
         h5td.close()
-        reopened = PersistentTensorDict.from_h5(tmp_path / "file.h5")
+        reopened = PersistentTensorDict.from_h5(tmp_path / "file.h5", mode="r+")
         assert (reopened.to_tensordict() == td).all()
         assert set(reopened.keys(True)) == set(td.keys(True))
         # as before: it stays where it is, or it replaces the group that held it

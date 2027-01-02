@@ -3945,7 +3945,7 @@ class TestZarrWriteOps:
         ztd = td.to_zarr(tmp_path / "s.zarr")
         with pytest.raises(KeyError, match="already present|into itself"):
             ztd.rename_key_(old, new)
-        reopened = PersistentTensorDict.from_zarr(tmp_path / "s.zarr")
+        reopened = PersistentTensorDict.from_zarr(tmp_path / "s.zarr", mode="r+")
         assert (reopened.to_tensordict() == td).all()
         assert set(reopened.keys(True)) == set(td.keys(True))
         # as before: the entry stays where it is
