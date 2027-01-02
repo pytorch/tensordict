@@ -1056,8 +1056,12 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
                 total_bytes = numel * elem_size
                 if total_bytes > 0:
                     pipe.setrange(self._data_key(kp), total_bytes - 1, b"\x00")
-                elif self._batch_size:
-                    # reads find the entry by this key; nx: never over data
+                elif self._batch_size and (
+                    type(idx) is int
+                    or isinstance(_non_tensor_positions(idx, batch_dim), list)
+                ):
+                    # reads find the entry by this key; nx: never over data. Not
+                    # for an index whose full_shape is wrong, such as an N-D one.
                     pipe.set(self._data_key(kp), b"", nx=True)
                 meta = {
                     "shape": json.dumps(full_shape),
