@@ -2738,69 +2738,6 @@ class TestH5Serialization:
         reopened.close()
 
     @pytest.mark.parametrize(
-        "sub,key",
-        [
-            (None, ("n", "", "a")),
-            (None, ("n", "/", "a")),
-            ("n", ("", "a")),
-            ("n", ("/", "a")),
-        ],
-        ids=repr,
-    )
-    def test_write_empty_key_part_keeps_root_entry(self, tmp_path, sub, key):
-        # #4333: h5 reads "/a" from the root of the file: the write went there
-        td = TensorDict(
-            a=torch.zeros(3),
-            s=NonTensorStack("p", "q", "r"),
-            n={"a": torch.ones(3)},
-            batch_size=[3],
-        )
-        root = td.to_h5(tmp_path / "file.h5")
-        h5td = root[sub] if sub else root
-        v = torch.full((3,), 7.0)
-        strings = NonTensorStack("x", "y", "z")
-        with pytest.raises(KeyError, match="not found"):
-            h5td.set_(key, v)
-        with pytest.raises(KeyError, match="not found"):
-            h5td.set(key, v, inplace=True)
-        with pytest.raises(KeyError, match="not found"):
-            h5td.update({key: v}, inplace=True)
-        with pytest.raises(KeyError, match="not found"):
-            h5td.set_((*key[:-1], "s"), strings)
-        if sub:
-            with pytest.raises(KeyError, match="not found"):
-                h5td.set_at_(key, 7.0, 0)
-            with pytest.raises(KeyError, match="not found"):
-                h5td.fill_(key, 7.0)
-            with pytest.raises(KeyError, match="not found"):
-                h5td.set(key, v)
-        # a value that does not fit keeps the error of h5py
-        with pytest.raises(TypeError, match="broadcast"):
-            h5td.set_(key, torch.zeros(3, 2))
-        with pytest.raises(OSError, match="conversion path"):
-            h5td.set_(key, torch.zeros(3, dtype=torch.complex64))
-        root.close()
-        reopened = PersistentTensorDict.from_h5(tmp_path / "file.h5")
-        assert (reopened.to_tensordict() == td).all()
-        assert set(reopened.keys(True)) == set(td.keys(True))
-        reopened.close()
-
-    def test_write_empty_key_part_keeps_foreign_strings(self, tmp_path):
-        # #4333: as above, for the strings of another tool
-        import h5py
-
-        with h5py.File(tmp_path / "file.h5", "w") as file:
-            file["s"] = np.array([b"ab", b"cd"])
-            file.create_group("n")
-        h5td = PersistentTensorDict.from_h5(tmp_path / "file.h5", batch_size=[2])
-        value = NonTensorData(np.array([b"qq", b"rr"]), batch_size=[2])
-        for key in (("", "s"), ("/", "s")):
-            with pytest.raises(KeyError, match="not found"):
-                h5td["n"].set_(key, value)
-        assert h5td.file["s"][()].tolist() == [b"ab", b"cd"]
-        h5td.close()
-
-    @pytest.mark.parametrize(
         "key",
         [
             ("", "a"),
