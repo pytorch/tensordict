@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import contextlib
 import ctypes
 import dataclasses
 import faulthandler
@@ -18,6 +19,7 @@ import os
 import pickle
 import re
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -52,6 +54,7 @@ from tensordict import (
     UnbatchedTensor,
 )
 from tensordict.tensorclass import (
+    _update_shared_nontensor,
     MetaData,
     NonTensorData,
     NonTensorDataBase,
@@ -2725,6 +2728,81 @@ class TestNonTensorData:
         copy = td.to_tensordict()
         for key, value in (("number", number), ("not_utf8", not_utf8)):
             assert copy.get(key)._non_tensordict["data"] is value
+
+    @pytest.mark.parametrize("device", ["cpu", "meta"])
+    @pytest.mark.parametrize("rows_first", [False, True])
+    def test_lazy_stack_strings_after_to_inplace(self, rows_first, device):
+        # #4425: to(device, inplace=True) gives the new device to one string for
+        # a whole batch, and not to one string per row. A lazy stack that holds
+        # both raised when the strings were read.
+        one = TensorDict(x=torch.zeros(2), s="a", batch_size=[2])
+        rows = TensorDict(x=torch.zeros(2), s=["b", "c"], batch_size=[2])
+        members, expected = [one, rows], [["a", "a"], ["b", "c"]]
+        if rows_first:
+            members, expected = members[::-1], expected[::-1]
+        stack = lazy_stack(members)
+        assert stack.to(device, inplace=True) is stack
+        assert stack["x"].device.type == device
+        assert stack["s"] == expected
+        assert stack.to_dict()["s"] == expected
+        for copy in (
+            stack.to_tensordict(),
+            stack.clone(),
+            stack.consolidate(),
+            pickle.loads(pickle.dumps(stack)),
+            stack.to("meta", inplace=True),
+        ):
+            assert copy["s"] == expected
+        stack.set_at_("s", "new", (0, 0))
+        expected[0][0] = "new"
+        assert stack["s"] == expected
+
+    @pytest.mark.parametrize("stack", [torch.stack, lazy_stack])
+    def test_stack_strings_after_to_inplace(self, stack):
+        # #4425: torch.stack of a tensordict that was moved in place and one that
+        # was built on the device raised. The batch holds the entries of its
+        # samples, which the move does not change.
+        samples = [TensorDict(x=torch.zeros(()), s=s) for s in "abc"]
+        batch = torch.stack(samples[:2])
+        batch.to("cpu", inplace=True)
+        built = TensorDict(x=torch.zeros(2), s=["d", "e"], batch_size=[2], device="cpu")
+        for tds in ([batch, built], [built, batch]):
+            result = stack(tds)
+            assert result.device == torch.device("cpu")
+            assert result["s"] == [td["s"] for td in tds]
+            assert result.get("s").device is None
+        assert torch.stack(samples[1:])["s"] == ["b", "c"]
+
+    def test_nontensorstack_device_of_entries(self):
+        # #4425: the device of a string says nothing about where its data is, so
+        # the entries of a stack can have different ones. If one of them holds a
+        # tensor, at any place, they are checked as the members of any lazy stack.
+        stack = NonTensorStack(
+            NonTensorStack("a", "b"),
+            NonTensorData({"c": 1}, batch_size=[2], device="cpu"),
+            MetaData("d", batch_size=[2], device="meta"),
+        )
+        assert stack.device is None
+        assert stack.tolist() == [["a", "b"], [{"c": 1}] * 2, ["d", "d"]]
+        for entry in (
+            NonTensorData(torch.zeros(3), batch_size=[2], device="cpu"),
+            NonTensorStack("b", NonTensorData(torch.zeros(3))),
+            NonTensorData(TensorDict(a=torch.zeros(3)), batch_size=[2]),
+            _NonTensorDataWithExtra("a", extra=torch.zeros(2), batch_size=[2]),
+            _NonTensorDataWithExtra.from_tensordict(
+                TensorDict(extra=torch.zeros(2), batch_size=[2]), {"data": "a"}
+            ),
+            TensorDict(batch_size=[2]),
+        ):
+            other = NonTensorData("a", batch_size=[2], device="meta")
+            # has the device of entry
+            same = NonTensorData("b", batch_size=[2], device=entry.device)
+            for entries in (
+                [entry, other],
+                *itertools.permutations([entry, other, same]),
+            ):
+                with pytest.raises(RuntimeError, match="devices differ"):
+                    NonTensorStack(*entries)
 
     def test_nontensorstack_tolist_convert_nodes(self):
         stack = NonTensorStack.from_list(["a", "b"])
@@ -6407,6 +6485,105 @@ class TestNonTensorData:
         assert [row["s"] for row in dst.unbind(0)] == [value] * 3
         with pytest.raises((NotImplementedError, RuntimeError)):
             dst.load_state_dict(make(1.0, (3, 4), src_rows).state_dict())
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _next_request_interrupted(td, error):
+        # as if a signal handler raises while the thread waits for the answer
+        class Interrupted:
+            def __init__(self, connection):
+                self.connection, self.cut = connection, False
+
+            def __getattr__(self, name):
+                return getattr(self.connection, name)
+
+            def recv(self):
+                if not self.cut:
+                    self.cut = True
+                    raise error("interrupted")
+                return self.connection.recv()
+
+        td["a"]  # opens the connection of this thread
+        local = td.get("a")._non_tensordict["data"]._tls.__dict__
+        local["connection"] = Interrupted(local["connection"])
+        try:
+            yield
+        finally:
+            # a failed test leaves no answer for the next one
+            if isinstance(local.get("connection"), Interrupted):
+                local.pop("connection").close()
+
+    @pytest.mark.parametrize("call", ["read", "update_", "share_memory_", "memmap"])
+    @pytest.mark.parametrize("value", [{"k": 1}, [1]], ids=["dict", "list"])
+    @pytest.mark.parametrize("error", [KeyboardInterrupt, TimeoutError])
+    def test_shared_dict_after_interrupted_request(self, tmp_path, call, value, error):
+        # #4432: an exception, such as one of Ctrl-C, that came while a shared dict or
+        # list was read or written left the answer unread. Each later read in the
+        # thread then returned the value of the one before it
+        entries = {"a": value, "b": {"k": 2}, "c": [3]}
+        td = TensorDict({k: NonTensorData(v) for k, v in entries.items()})
+        td.share_memory_()
+        with self._next_request_interrupted(td, error):
+            with pytest.raises(error, match="interrupted"):
+                if call == "read":
+                    td["a"]
+                elif call == "update_":
+                    td.update_({"a": NonTensorData(type(value)())})
+                elif call == "share_memory_":
+                    TensorDict(a=NonTensorData(value)).share_memory_()
+                else:
+                    td.memmap(tmp_path)
+            assert td["b"] == entries["b"]
+            assert td["c"] == entries["c"]
+            if call != "update_":
+                assert td["a"] == value
+            td.update_({"b": NonTensorData({"k": 4})})
+            assert td["b"] == {"k": 4}
+            assert td["c"] == entries["c"]
+
+    @pytest.mark.skipif(
+        os.name == "nt", reason="a Windows pipe can't be closed in one direction only"
+    )
+    @pytest.mark.parametrize("meanwhile", ["nothing", "default timeout", "handler"])
+    def test_shared_list_after_interrupted_slow_write(self, meanwhile):
+        # #4432: the process with the values still carries out a write that was cut
+        # short: it must not replace the value of a later write
+        class Slow:
+            def __reduce__(self):
+                return time.sleep, (1,)
+
+        td = TensorDict(a=NonTensorData([0]), b=NonTensorData({"k": 2}))
+        td.share_memory_()
+        shared = td.get("a")._non_tensordict["data"]
+        read = []
+
+        def handler(*args):
+            # the second alarm ends a wait that would have no end
+            if read:
+                raise TimeoutError("the write still waits")
+            read.append(td["b"])
+
+        default_timeout = socket.getdefaulttimeout()
+        with self._next_request_interrupted(td, KeyboardInterrupt):
+            with pytest.raises(KeyboardInterrupt, match="interrupted"):
+                _update_shared_nontensor(shared, [Slow()])
+            if meanwhile == "default timeout":
+                socket.setdefaulttimeout(30)
+            elif meanwhile == "handler":
+                old_handler = signal.signal(signal.SIGALRM, handler)
+                signal.setitimer(signal.ITIMER_REAL, 0.3, 20)
+            try:
+                _update_shared_nontensor(shared, [1])
+            finally:
+                if meanwhile == "default timeout":
+                    socket.setdefaulttimeout(default_timeout)
+                elif meanwhile == "handler":
+                    signal.setitimer(signal.ITIMER_REAL, 0)
+                    signal.signal(signal.SIGALRM, old_handler)
+            time.sleep(1.5)
+            assert td["a"] == [1]
+            assert td["b"] == {"k": 2}
+            assert read == ([{"k": 2}] if meanwhile == "handler" else [])
 
     def test_shared_list_and_dict_read_in_one_request(self, monkeypatch):
         # #4384: one request for each item took 2 ms for 100 items, and another
