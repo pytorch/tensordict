@@ -4926,7 +4926,7 @@ class TestZarrInterop:
             for source in (td, TensorDict.from_zarr(path)):
                 source[:2].to_zarr(path / "new")
                 source["n"].to_zarr(StorePath(LocalStore(path), "n/new"))
-                source.clone(newfile=path / "copy")
+                source.to_zarr(path / "copy")
                 left = TensorDict.from_zarr(path / "new")
                 assert left["a"].tolist() == [1, 2]
                 assert (TensorDict.from_zarr(path / "n" / "new")["b"] == 1).all()
