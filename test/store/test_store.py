@@ -729,6 +729,98 @@ class TestTensorDictStore:
             td.clear_redis()
             td.close()
 
+    @pytest.mark.parametrize(
+        "batch_size,index",
+        [
+            ([3], 0),
+            ([3], slice(0, 2)),
+            ([3], slice(0, 0)),
+            ([0], slice(None)),
+            ([2, 3], 0),
+        ],
+    )
+    def test_zero_numel_indexed_write(self, store_kwargs, batch_size, index):
+        # #4365: an indexed write of a new entry without elements registered a
+        # key whose reads raise a KeyError
+        td = TensorDictStore(batch_size=batch_size, **store_kwargs)
+        try:
+            shape = torch.zeros(batch_size)[index].shape
+            td[index] = {"a": torch.zeros(*shape, 2, 0, dtype=torch.int32)}
+            fresh = TensorDictStore.from_store(td_id=td._td_id, **store_kwargs)
+            try:
+                for reader in (td, fresh):
+                    for result in (reader["a"], reader.to_tensordict()["a"]):
+                        assert result.shape == (*batch_size, 2, 0)
+                        assert result.dtype == torch.int32
+            finally:
+                fresh.close()
+        finally:
+            td.clear_redis()
+            td.close()
+
+    def test_zero_numel_wrong_shape(self, store_kwargs):
+        # #4365: a value that does not fit the batch size gives an entry that
+        # can't be read. The rest of the store can still be read.
+        td = TensorDictStore(batch_size=[2, 3], **store_kwargs)
+        try:
+            td[0] = {"right": torch.zeros(3, 0)}
+            td[0] = {"wrong": torch.zeros(0)}
+            assert set(td.to_tensordict().keys()) == {"right"}
+        finally:
+            td.clear_redis()
+            td.close()
+
+    @pytest.mark.parametrize("method", ["set_at_", "update_at_"])
+    def test_zero_numel_index_past_batch_dims(self, store_kwargs, method):
+        # #4365: an index of the leaf's own dims also creates the entry
+        td = TensorDictStore(batch_size=[3], **store_kwargs)
+        index = (slice(None), slice(None))
+        try:
+            if method == "set_at_":
+                td.set_at_("a", torch.zeros(3, 0), index)
+            else:
+                td.update_at_({"a": torch.zeros(3, 0)}, index)
+            assert td["a"].shape == (3, 0)
+        finally:
+            td.clear_redis()
+            td.close()
+
+    @pytest.mark.parametrize("read", ["get", "to_tensordict"])
+    def test_zero_numel_second_store(self, store_kwargs, read):
+        # #4365: a second store that read the entry does not keep its shape
+        td = TensorDictStore(batch_size=[3], **store_kwargs)
+        other = TensorDictStore(batch_size=[3], td_id=td._td_id, **store_kwargs)
+        try:
+            td[0] = {"z": torch.zeros(0)}
+            z = other["z"] if read == "get" else other.to_tensordict()["z"]
+            assert z.shape == (3, 0)
+            td["z"] = torch.ones(3, 2)
+            assert (other["z"] == torch.ones(3, 2)).all()
+            other[0] = {"z": torch.full((2,), 5.0)}
+            assert td["z"].tolist() == [[5.0, 5.0], [1.0, 1.0], [1.0, 1.0]]
+        finally:
+            td.clear_redis()
+            td.close()
+            other.close()
+
+    @pytest.mark.parametrize("batch_size,shape", [([3], [0]), ([0], [2]), ([], [0])])
+    def test_zero_numel_from_schema(self, store_kwargs, batch_size, shape):
+        # #4365: from_schema did the same
+        schema = {"a": (shape, torch.int32), ("n", "b"): (shape, torch.float32)}
+        td = TensorDictStore.from_schema(schema, batch_size=batch_size, **store_kwargs)
+        try:
+            fresh = TensorDictStore.from_store(td_id=td._td_id, **store_kwargs)
+            try:
+                for reader in (td, fresh):
+                    assert reader["a"].shape == (*batch_size, *shape)
+                    assert reader["a"].dtype == torch.int32
+                    assert reader["n", "b"].shape == (*batch_size, *shape)
+            finally:
+                fresh.close()
+        finally:
+            td.clear_redis()
+            td.close()
+
     def test_contiguous(self, store_td):
         """contiguous should materialize."""
         tensor = torch.randn(10, 3)
@@ -3733,6 +3825,23 @@ class TestLazyStackedTensorDictStore:
         assert torch.allclose(store_td[2]["a"], torch.zeros(4, 3))
         # Unchanged
         assert torch.allclose(store_td[0]["a"], tds[0]["a"])
+
+    @pytest.mark.parametrize("shape", [(0,), (2, 0)])
+    def test_element_new_zero_numel(self, store_stack, store_kwargs, shape):
+        # #4365: a new key without elements, written to one element, raised a
+        # ResponseError although it created the entry
+        store_td, tds, lazy_td = store_stack
+        store_td[1]["z"] = torch.zeros(4, *shape)
+        fresh = LazyStackedTensorDictStore.from_store(
+            td_id=store_td._td_id, **store_kwargs
+        )
+        try:
+            for reader in (store_td, fresh):
+                assert reader["z"].shape == (5, 4, *shape)
+                assert reader[1]["z"].shape == (4, *shape)
+                assert reader.to_tensordict()["z"].shape == (5, 4, *shape)
+        finally:
+            fresh.close()
 
     # ---- Write: td[tensor_index] = subtd ----
 
