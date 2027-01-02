@@ -24,6 +24,7 @@ import operator
 import os
 import pickle
 import shutil
+import socket
 import sys
 import threading
 import warnings
@@ -10103,6 +10104,51 @@ def _filled_list(value, shape) -> list:
     return [_filled_list(value, shape[1:]) for _ in range(shape[0])]
 
 
+def _finish_cut_request(connection) -> None:
+    """Waits until the process with the shared values has carried out what it got on ``connection``, and closes it.
+
+    Otherwise, a write that was cut short could replace the value of a later one.
+    """
+    # a Windows pipe can't be closed in one direction only
+    if os.name != "nt" and not connection.closed:
+        try:
+            with socket.socket(fileno=os.dup(connection.fileno())) as sender:
+                # not the timeout of socket.setdefaulttimeout()
+                sender.settimeout(None)
+                sender.shutdown(socket.SHUT_WR)
+                # the answer, and then the end, as no other request can come
+                while sender.recv(1 << 16):
+                    pass
+        except OSError as err:
+            if err.errno is None:
+                # not one of the connection: a signal handler raised it
+                raise
+    connection.close()
+
+
+class _WholeRequests:
+    """Keeps the requests to the process of ``proxy`` apart if an exception, such as a KeyboardInterrupt, cuts one short.
+
+    multiprocessing keeps one connection per thread, for all shared dicts and
+    lists. The answer to the request would still arrive there, and the next
+    request would take it for its own. So the next request gets a new connection.
+    """
+
+    __slots__ = ("local",)
+
+    def __init__(self, proxy):
+        self.local = proxy._tls.__dict__
+
+    def __enter__(self):
+        if "cut" in self.local:
+            _finish_cut_request(self.local["cut"])
+            self.local.pop("cut", None)
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        if exc_type is not None and "connection" in self.local:
+            self.local["cut"] = self.local.pop("connection")
+
+
 def _share_memory_nontensor(data, manager: multiprocessing.managers.SyncManager | None):
     # a dict and a list need the manager: with None, that of this process
     # bool is a subclass of int: check it first so that it stays a bool.
@@ -10115,7 +10161,8 @@ def _share_memory_nontensor(data, manager: multiprocessing.managers.SyncManager 
         return mp.Value(ctypes.c_double, data)
     if isinstance(data, dict):
         result = (manager or _mp_manager()).dict()
-        result.update(data)
+        with _WholeRequests(result):
+            result.update(data)
         return result
     if isinstance(data, str):
         data = data.encode("utf-8")
@@ -10124,7 +10171,8 @@ def _share_memory_nontensor(data, manager: multiprocessing.managers.SyncManager 
         return result
     if isinstance(data, list):
         result = (manager or _mp_manager()).list()
-        result.extend(data)
+        with _WholeRequests(result):
+            result.extend(data)
         return result
     # bytes also end up here: a c_char array would be read back as a str.
     # In all other cases, we just return the tensor. It's ok because the content
@@ -10192,9 +10240,11 @@ def _from_shared_nontensor(nontensor):
     # one request to the manager: list() and dict() make one for each item, and
     # another process can write in between
     if isinstance(nontensor, multiprocessing.managers.ListProxy):
-        return nontensor[:]
+        with _WholeRequests(nontensor):
+            return nontensor[:]
     if isinstance(nontensor, multiprocessing.managers.DictProxy):
-        return nontensor.copy()
+        with _WholeRequests(nontensor):
+            return nontensor.copy()
     return nontensor
 
 
@@ -10374,21 +10424,24 @@ def _update_shared_nontensor(nontensor, val, *, clear=True):
     """
     if isinstance(nontensor, multiprocessing.managers.ListProxy):
         # read val first: it can be nontensor itself
-        nontensor[:] = list(_from_shared_nontensor(val))
+        val = list(_from_shared_nontensor(val))
+        with _WholeRequests(nontensor):
+            nontensor[:] = val
     elif isinstance(nontensor, multiprocessing.managers.DictProxy):
         val = dict(_from_shared_nontensor(val))
-        if val and not clear:
+        with _WholeRequests(nontensor):
+            if val and not clear:
+                nontensor.update(val)
+                if len(nontensor) == len(val):
+                    return
+                for key in nontensor.keys():
+                    if key not in val:
+                        nontensor.pop(key, None)
+                if len(nontensor) == len(val):
+                    return
+                # a key does not equal its copy in the manager, such as NaN
+            nontensor.clear()
             nontensor.update(val)
-            if len(nontensor) == len(val):
-                return
-            for key in nontensor.keys():
-                if key not in val:
-                    nontensor.pop(key, None)
-            if len(nontensor) == len(val):
-                return
-            # a key does not equal its copy in the manager, such as NaN
-        nontensor.clear()
-        nontensor.update(val)
     elif isinstance(nontensor, multiprocessing.sharedctypes.Synchronized):
         obj = nontensor.get_obj()
         if isinstance(obj, ctypes.c_bool):
