@@ -538,8 +538,11 @@ def _reopen(open_with, mode, filename):
         if mode == "w" and (os.path.exists(path) or not os.path.islink(path)):
             try:
                 return open_with("w-")
-            except FileExistsError:
-                pass
+            except (OSError, ValueError) as err:
+                # h5py and zarr have other errors than FileExistsError for a
+                # file that another thread has just made
+                if not isinstance(err, FileExistsError) and "exists" not in str(err):
+                    raise
             # something is there
             return open_with("r+")
     return open_with(mode)

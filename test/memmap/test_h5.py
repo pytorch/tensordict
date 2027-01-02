@@ -4107,6 +4107,33 @@ class TestH5Serialization:
         h5py.File(path, "w").close()
         assert excinfo.value is not None
 
+    def test_copy_while_another_thread_makes_file(self, tmp_path, monkeypatch):
+        # #4444: with mode="w", the copy makes a missing file. If another thread
+        # was faster, it must open the file of that one
+        path = tmp_path / "s.h5"
+        h5td = PersistentTensorDict(filename=path, mode="w", batch_size=[3])
+        h5td["a"] = torch.arange(3.0)
+        h5td.close()
+        path.unlink()
+        h5py_file = h5py.File
+        made = []
+
+        def after_the_first_open(name, mode="r", **kwargs):
+            try:
+                return h5py_file(name, mode=mode, **kwargs)
+            finally:
+                if not made:
+                    made.append(h5py_file(path, "w"))
+                    made[0]["b"] = np.arange(3.0)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(h5py, "File", after_the_first_open)
+            out = h5td.copy()
+        assert list(out.keys()) == ["b"]
+        assert (out["b"] == torch.arange(3.0)).all()
+        out.close()
+        made[0].close()
+
     @pytest.mark.parametrize("as_bytes", [False, True])
     def test_unpickle_creates_target_of_dangling_link(self, tmp_path, as_bytes):
         # #4444: the load of a mode="w" pickle creates the file that a link
