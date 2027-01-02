@@ -12,6 +12,7 @@ import json
 import math
 import os
 import pickle
+import re
 import tempfile
 import warnings
 import weakref
@@ -19,9 +20,8 @@ from collections import defaultdict
 from functools import cache
 from itertools import chain
 from numbers import Number
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any, Callable, overload, Type, TYPE_CHECKING
-from urllib.parse import urlsplit
 
 import numpy as np
 import tensordict.base as _td_base
@@ -54,6 +54,7 @@ from tensordict.base import (
     _refuse_packed,
     _register_tensor_class,
     _unwrap,
+    _unwrap_params,
     BEST_ATTEMPT_INPLACE,
     is_tensor_collection,
     T,
@@ -538,76 +539,36 @@ def _reopen(open_with, mode):
     return open_with(mode)
 
 
-def _zarr_place(store, *, emptied: bool = False) -> tuple | None:
-    """Where ``store``, a path or a zarr store, lies, in parts: the same for each way to write it.
+def _zarr_place(store) -> tuple[str, ...]:
+    """The folder, or the dict, that ``store`` names, in parts; empty for URLs and other kinds of store."""
+    from zarr.storage import LocalStore, MemoryStore, StorePath
 
-    Returns ``None`` for a store that is neither a local folder nor in memory,
-    and with ``emptied`` if zarr refuses to empty ``store``. Opens nothing.
-    """
-    from zarr.storage import (
-        FsspecStore,
-        LocalStore,
-        MemoryStore,
-        StorePath,
-        WrapperStore,
-    )
-
-    if emptied and getattr(store, "read_only", False):
-        return None
-    if isinstance(store, (str, Path)):
-        url = urlsplit(str(store))
-        if url.netloc or url.query or url.fragment:
-            return None  # zarr releases read such a name differently
-        if str(store).startswith("file://"):
-            store = url.path
-        elif url.scheme not in ("", Path(store).drive[:1].lower()):
-            return None  # another URL
-        store = LocalStore(store)
-    elif isinstance(store, dict):
-        store = MemoryStore(store)
     path = ""
     if isinstance(store, StorePath):
         store, path = store.store, store.path
-    while isinstance(store, WrapperStore):
-        store = store._store
-    if isinstance(store, MemoryStore):
-        # a ManagedMemoryStore is a folder of a dict that it shares
-        prefix = getattr(store, "path", "")
-        return (id(store._store_dict), *PurePosixPath(prefix, path).parts)
+    if type(store) is MemoryStore:
+        store = store._store_dict
+    if isinstance(store, dict):
+        return Path(str(id(store)), path).parts
     if isinstance(store, LocalStore):
-        folder = Path(store.root, path)
-    elif isinstance(store, FsspecStore) and store.fs.protocol in (
-        "file",
-        ("file", "local"),
-    ):
-        folder = Path(store.path, path)
-    else:
-        return None
-    if emptied and os.path.islink(folder):
-        return None
-    return ("", *Path(os.path.realpath(folder)).parts)
+        store = store.root
+    elif not isinstance(store, (str, Path)) or re.search("://|[?#]", str(store)):
+        return ()
+    return Path(os.path.realpath(Path(store, path))).parts
 
 
 def _empties_source(file, filename) -> bool:
     """Whether a new zarr store at ``filename`` deletes what the zarr group ``file`` reads."""
     import zarr
 
-    target = _zarr_place(filename, emptied=True)
-    source = _zarr_place(file.store_path)
-    if target is None or source is None:
-        return False
+    target, source = _zarr_place(filename), _zarr_place(file.store_path)
     n = min(len(target), len(source))
-    if target[:n] != source[:n]:
+    if not n or target[:n] != source[:n]:
         return False
-    # what the store holds now, in the part that would be emptied
-    node = zarr.open_group(file.store_path, mode="r", use_consolidated=False)
-    for name in target[n:]:
-        if isinstance(node, zarr.Array) or name not in node:
-            return False
-        node = node[name]
-    nodes = [node]
-    if isinstance(node, zarr.Group):
-        nodes = [child for _, child in node.members(None)]
+    # what the store holds now, in the part that would be emptied: an error if nothing
+    path = "/".join(target[n:])
+    node = zarr.open(file.store_path, path=path, mode="r", use_consolidated=False)
+    nodes = [x for _, x in node.members(None)] if hasattr(node, "members") else [node]
     if file.metadata.consolidated_metadata is None:
         return bool(nodes)
     # only the chunks are read from the store
@@ -680,10 +641,9 @@ class _H5Backend(_PersistentBackend):
         # HDF5 refuses to empty an open file
         if not td.file and _is_same_folder(str(td.filename), str(filename)):
             raise RuntimeError(
-                f"Cannot save a tensordict over its own h5 file ({filename}) "
-                "after close(): its values can no longer be read, and the file "
-                "would be emptied. Open the file again, and save a copy of it, "
-                "for example copy = td.to_tensordict(); td.close(); copy.to_h5(path)."
+                f"Cannot save a tensordict over its own h5 file ({filename}) after "
+                "close(): the file would be emptied. Open it again, and save a copy: "
+                "copy = td.to_tensordict(); td.close(); copy.to_h5(path)."
             )
 
     def close(self, file) -> None:
@@ -1543,15 +1503,12 @@ class _ZarrBackend(_PersistentBackend):
                 warnings.simplefilter("ignore")
                 empties = _empties_source(td.file, filename)
         except Exception:
-            # such as no store there any more, or damaged metadata: the save
-            # goes on as it did without this check
-            return
+            return  # nothing there to lose, or damaged metadata: the save goes on
         if empties:
             raise RuntimeError(
                 "Cannot save a tensordict over the zarr store that it reads from "
-                f"({filename}): the store would be emptied before its values are "
-                "read. Save it to another path. Or save a copy, for example "
-                "td.to_tensordict().to_zarr(path)."
+                f"({filename}): it would be emptied first. Save to another path, or "
+                "save a copy: td.to_tensordict().to_zarr(path)."
             )
 
     def finalize(self, file) -> None:
@@ -4513,16 +4470,13 @@ def _nul_keys(td: TensorDictBase) -> list[tuple[str, ...]]:
 
 def _files_in(td: TensorDictBase) -> list[PersistentTensorDict]:
     """The h5 and zarr tensordicts that ``td`` is, is a view of, or holds. No file is read."""
-    if type(td) is not TensorDict:
-        td = _unwrap(td)
+    td = _unwrap_params(td)
     if isinstance(td, TensorDict):
         held = td._tensordict.values()
     elif isinstance(td, PersistentTensorDict):
         return [td]
-    else:  # a lazy stack, a view, a TensorDictParams
-        held = getattr(td, "tensordicts", None) or [
-            getattr(td, name, None) for name in ("_source", "_param_td")
-        ]
+    else:  # a lazy stack or a view
+        held = getattr(td, "tensordicts", None) or [getattr(td, "_source", None)]
     return [
         file
         for value in held

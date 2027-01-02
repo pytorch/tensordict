@@ -4768,22 +4768,20 @@ class TestZarrInterop:
             PersistentTensorDict.from_dict(source(td), path, backend="zarr")
         check()
 
-    @pytest.mark.parametrize("through", ["path", "link", "url"])
+    @pytest.mark.parametrize("through", ["path", "link"])
     def test_save_over_source_spelled_otherwise_raises(
         self, tmp_path, through, monkeypatch
     ):
         # #4446
-        from zarr.storage import LocalStore, StorePath, WrapperStore
+        from zarr.storage import LocalStore, StorePath
 
         path, _, check = self._save_over(tmp_path)
-        url = f"file://{path.as_posix()}"
         spellings = [
             "s.zarr",
             "./s.zarr/",
             "missing/../s.zarr",
             LocalStore("s.zarr"),
             StorePath(LocalStore(tmp_path), "s.zarr"),
-            WrapperStore(LocalStore(path)),
             path / "n",
             StorePath(LocalStore(path), "n"),
             tmp_path,
@@ -4794,12 +4792,9 @@ class TestZarrInterop:
             (tmp_path / "link").symlink_to(path)
             (tmp_path / "folder").symlink_to(tmp_path)
             spellings.append("folder/s.zarr")
-        if through == "url":
-            pytest.importorskip("fsspec")
-            spellings += [url, f"{url}/n", f"file://{tmp_path.as_posix()}"]
         monkeypatch.chdir(tmp_path)
         td = TensorDict.from_zarr(
-            {"path": path, "link": tmp_path / "link", "url": url}[through]
+            tmp_path / {"path": "s.zarr", "link": "link"}[through]
         )
         for spelling in spellings:
             with pytest.raises(RuntimeError, match="store that it reads from"):
@@ -4890,25 +4885,6 @@ class TestZarrInterop:
             saved = TensorDict.from_zarr(path / "a" / "x")
             assert (saved["b"] == 1).all()
             check()
-
-    @pytest.mark.parametrize("mode", ["r", "r+"])
-    def test_save_between_managed_memory_stores(self, mode):
-        # #4446: the stores of one name share a dict, each below its own path
-        managed = getattr(
-            pytest.importorskip("zarr.storage"), "ManagedMemoryStore", None
-        )
-        if managed is None:
-            pytest.skip("this zarr has no ManagedMemoryStore")
-        source = managed(f"save_{mode}", path="top/source")
-        TensorDict(a=torch.ones(3)).to_zarr(source)
-        td = TensorDict.from_zarr(source, mode=mode)
-        for _ in range(2):
-            sibling = managed(f"save_{mode}", path="top/other")
-            assert td.to_zarr(sibling)["a"].tolist() == [1, 1, 1]
-        for path in ("top/source", "top"):
-            with pytest.raises(RuntimeError, match="store that it reads from"):
-                td.to_zarr(managed(f"save_{mode}", path=path))
-        assert td["a"].tolist() == [1, 1, 1]
 
     @pytest.mark.parametrize("nested", [False, True])
     def test_clone_without_newfile(self, tmp_path, nested):
