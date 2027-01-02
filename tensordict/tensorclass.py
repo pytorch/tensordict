@@ -9768,7 +9768,7 @@ class NonTensorStack(LazyStackedTensorDict):
         try:
             if not is_tensor_collection(value):
                 if isinstance(value, list):
-                    value = self._stack_rows(index, value)
+                    value = NonTensorStack(*value)
                 else:
                     value = NonTensorData(data=value)
             super().__setitem__(index, value)
@@ -9779,17 +9779,17 @@ class NonTensorStack(LazyStackedTensorDict):
         finally:
             _BREAK_ON_MEMMAP.value = True
 
-    def _stack_rows(self, index: IndexType, rows: list) -> NonTensorStack:
-        """The stack that ``self[index] = rows`` writes: nested if ``rows`` fit its shape, else one value per item."""
+    def _stack_rows(self, index: IndexType, rows: list) -> NonTensorStack | list:
+        """``rows``, as a stack of their items if they are lists nested as the shape of ``self[index]``."""
         cls = type(index)
         ndim = self.batch_dims - (cls is int)
         if ndim > 1 and (cls is int or cls is slice):
             shape = self.batch_size[-ndim:]
             if cls is slice:
                 shape = (len(range(shape[0])[index]), *shape[1:])
-            if _fits_shape(rows, shape):
+            if 0 not in shape and _fits_shape(rows, shape):
                 return NonTensorStack._from_list(rows, device=None, ndim=ndim)
-        return NonTensorStack(*rows)
+        return rows
 
     def _setitem_member(self, member: int, member_index: IndexType, piece) -> None:
         td = self.tensordicts[member]

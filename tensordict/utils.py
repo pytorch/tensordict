@@ -5477,11 +5477,13 @@ class LinkedList(list):
         # fails.
         is_slice = isinstance(key, slice)
         old = list(self) if is_slice else list.__getitem__(self, key)
-        if is_slice and value is self:
-            # the first write changes it
-            value = old
         super().__setitem__(key, value)
+        if value is self and is_slice and len(self) == len(old):
+            # the line above has reordered it
+            value = old
         try:
+            if isinstance(value, list) and hasattr(td, "_stack_rows"):
+                value = td._stack_rows(key, value)
             td[key] = value
         except Exception:
             super().__setitem__(slice(None) if is_slice else key, old)

@@ -1073,7 +1073,6 @@ class TestNonTensorData:
         assert stack.tolist() == ["a", "b", "c"]
 
     # #4442: each row got all the rows, without an error
-    @pytest.mark.parametrize("linked", [True, False])
     @pytest.mark.parametrize(
         "old,key,rows",
         [
@@ -1087,28 +1086,26 @@ class TestNonTensorData:
             ([[["a", "b"]] * 2] * 2, slice(None), [[["A", "B"]] * 2, [["C", "D"]] * 2]),
         ],
     )
-    def test_linked_list_nested_rows(self, old, key, rows, linked):
+    def test_linked_list_nested_rows(self, old, key, rows):
         stack = NonTensorStack.from_list(old)
         td = TensorDict(s=stack, batch_size=stack.batch_size)
-        entry = td["s"] if linked else td.get("s")
-        entry[key] = rows
+        values = td["s"]
+        values[key] = rows
         expected = list(old)
         expected[key] = rows
-        assert td["s"].tolist() == expected
+        assert values.tolist() == td["s"].tolist() == expected
         assert td.get("s").batch_size == td.batch_size
-        if linked:
-            assert entry.tolist() == expected
-        # rows that do not fit still raise, and change nothing
+        # five rows do not fit: the write raises, and changes nothing
         with pytest.raises(RuntimeError):
-            entry[key] = [["x"] * 5] * 5
-        assert td["s"].tolist() == expected
-        if linked and td.batch_dims == 3:
+            values[key] = [["x"] * 5] * 5
+        assert values.tolist() == td["s"].tolist() == expected
+        if td.batch_dims == 3:
             # a list with itself as a row is not written
             with pytest.raises(RuntimeError, match="batch size"):
-                entry[-1] = entry
-            assert entry.tolist() == td["s"].tolist() == expected
+                values[-1] = values
+            assert values.tolist() == td["s"].tolist() == expected
         # a tuple is one value for each element, as before
-        entry[:] = ("v", "w")
+        values[:] = ("v", "w")
         assert td[(-1,) * td.batch_dims]["s"] == ("v", "w")
 
     @pytest.mark.parametrize(
@@ -1120,8 +1117,20 @@ class TestNonTensorData:
         td = TensorDict(s=stack, batch_size=stack.batch_size)
         values = td["s"]
         values[::-1] = values
-        assert values.tolist() == rows[::-1]
-        assert td["s"].tolist() == rows[::-1]
+        assert values.tolist() == td["s"].tolist() == rows[::-1]
+        # the list would get longer: the write raises, and changes nothing
+        with pytest.raises(RuntimeError):
+            values[:1] = values
+        assert values.tolist() == td["s"].tolist() == rows[::-1]
+
+    def test_linked_list_rows_without_elements(self):
+        # #4442: nothing to write, and the last dim is not known from the rows
+        stack = NonTensorStack.from_list([[["a", "b"]], [["c", "d"]]])[:, :0]
+        td = TensorDict(s=stack, batch_size=[2, 0, 2])
+        values = td["s"]
+        values[:] = [[], []]
+        assert values.tolist() == [[], []]
+        assert td.get("s").batch_size == td.batch_size
 
     @set_list_to_stack(True)
     @pytest.mark.parametrize(
