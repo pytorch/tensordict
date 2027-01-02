@@ -785,6 +785,24 @@ class TestTensorDictStore:
             td.clear_redis()
             td.close()
 
+    @pytest.mark.parametrize("read", ["get", "to_tensordict"])
+    def test_zero_numel_second_store(self, store_kwargs, read):
+        # #4365: a second store that read the entry does not keep its shape
+        td = TensorDictStore(batch_size=[3], **store_kwargs)
+        other = TensorDictStore(batch_size=[3], td_id=td._td_id, **store_kwargs)
+        try:
+            td[0] = {"z": torch.zeros(0)}
+            z = other["z"] if read == "get" else other.to_tensordict()["z"]
+            assert z.shape == (3, 0)
+            td["z"] = torch.ones(3, 2)
+            assert (other["z"] == torch.ones(3, 2)).all()
+            other[0] = {"z": torch.full((2,), 5.0)}
+            assert td["z"].tolist() == [[5.0, 5.0], [1.0, 1.0], [1.0, 1.0]]
+        finally:
+            td.clear_redis()
+            td.close()
+            other.close()
+
     @pytest.mark.parametrize("batch_size,shape", [([3], [0]), ([0], [2]), ([], [0])])
     def test_zero_numel_from_schema(self, store_kwargs, batch_size, shape):
         # #4365: from_schema did the same

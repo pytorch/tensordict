@@ -748,7 +748,8 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
 
         shape = json.loads(meta["shape"])
         dtype = _str_to_dtype(meta["dtype"])
-        if self._meta_cache is not None:
+        # another store can still give an entry without bytes its real shape
+        if self._meta_cache is not None and data:
             self._meta_cache[key_path] = (shape, dtype)
         tensor = _bytes_to_tensor(data, shape, dtype)
         if self._device is not None:
@@ -818,7 +819,7 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
                     continue
                 shape = json.loads(meta["shape"])
                 dtype = _str_to_dtype(meta["dtype"])
-                if self._meta_cache is not None:
+                if self._meta_cache is not None and data:
                     self._meta_cache[kp] = (shape, dtype)
                 tensor = _bytes_to_tensor(data, shape, dtype)
             if self._device is not None:
