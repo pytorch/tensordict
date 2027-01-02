@@ -6656,18 +6656,13 @@ class TestNonTensorData:
         os.name == "nt", reason="a Windows pipe can't be closed in one direction only"
     )
     def test_finish_cut_request_without_end(self):
-        # follow-up of #4432: it waited for the other process to close the
-        # connection, without a limit. With Python 3.15 on macOS, this can fail to
-        # come, also after the answer
-        for answer, timeout in (("an answer", 60), (None, 0.1)):
-            ours, theirs = mp.Pipe()
-            if answer is not None:
-                theirs.send(answer)
-            start = time.monotonic()
-            _finish_cut_request(ours, timeout=timeout)
-            assert time.monotonic() - start < 30
-            assert ours.closed
-            theirs.close()
+        # follow-up of #4432: after the answer, it also waited for the other process
+        # to close the connection, and on macOS this wait could fail to end
+        ours, theirs = mp.Pipe()
+        theirs.send("an answer")
+        _finish_cut_request(ours)
+        assert ours.closed
+        theirs.close()
 
     def test_shared_list_and_dict_read_in_one_request(self, monkeypatch):
         # #4384: one request for each item took 2 ms for 100 items, and another

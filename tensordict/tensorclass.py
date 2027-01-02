@@ -10104,7 +10104,7 @@ def _filled_list(value, shape) -> list:
     return [_filled_list(value, shape[1:]) for _ in range(shape[0])]
 
 
-def _finish_cut_request(connection, timeout=60) -> None:
+def _finish_cut_request(connection) -> None:
     """Waits until the process with the shared values has carried out what it got on ``connection``, and closes it.
 
     Otherwise, a write that was cut short could replace the value of a later one.
@@ -10114,10 +10114,10 @@ def _finish_cut_request(connection, timeout=60) -> None:
         try:
             with socket.socket(fileno=os.dup(connection.fileno())) as sender:
                 sender.shutdown(socket.SHUT_WR)
-                # Either the answer comes, which the process sends once it is done,
-                # or the end, if it got no whole request. With Python 3.15 on macOS,
-                # the end can fail to come: so there is a limit
-                multiprocessing.connection.wait([sender], timeout)
+                # the answer, which the process sends once it is done, or the end, if
+                # it got no whole request. macOS can fail to wake a wait for the end
+                while not multiprocessing.connection.wait([sender], 1):
+                    sender.shutdown(socket.SHUT_WR)
         except OSError as err:
             if err.errno is None:
                 # not one of the connection: a signal handler raised it
