@@ -9480,7 +9480,9 @@ class NonTensorStack(LazyStackedTensorDict):
         )
 
     @classmethod
-    def _from_list(cls, datalist: List, device: torch.device, ndim: int | None = None):
+    def _from_list(
+        cls, datalist: List, device: torch.device | None, ndim: int | None = None
+    ):
         if (
             all(isinstance(item, list) for item in datalist)
             and all(len(item) == len(datalist[0]) for item in datalist)
@@ -9781,14 +9783,15 @@ class NonTensorStack(LazyStackedTensorDict):
 
     def _stack_rows(self, index: IndexType, rows: list) -> NonTensorStack | list:
         """``rows``, as a stack of their items if they are lists nested as the shape of ``self[index]``."""
-        cls = type(index)
-        ndim = self.batch_dims - (cls is int)
-        if ndim > 1 and (cls is int or cls is slice):
-            shape = self.batch_size[-ndim:]
-            if cls is slice:
-                shape = (len(range(shape[0])[index]), *shape[1:])
-            if 0 not in shape and _fits_shape(rows, shape):
-                return NonTensorStack._from_list(rows, device=None, ndim=ndim)
+        shape = tuple(self.batch_size)
+        if type(index) is int:
+            shape = shape[1:]
+        elif type(index) is slice:
+            shape = (len(range(shape[0])[index]), *shape[1:])
+        else:
+            return rows
+        if len(shape) > 1 and 0 not in shape and _fits_shape(rows, shape):
+            return NonTensorStack._from_list(rows, device=None, ndim=len(shape))
         return rows
 
     def _setitem_member(self, member: int, member_index: IndexType, piece) -> None:

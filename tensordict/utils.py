@@ -5482,8 +5482,11 @@ class LinkedList(list):
             # the line above has reordered it
             value = old
         try:
-            if isinstance(value, list) and hasattr(td, "_stack_rows"):
-                value = td._stack_rows(key, value)
+            if isinstance(value, list):
+                # only a NonTensorStack has it
+                stack_rows = getattr(td, "_stack_rows", None)
+                if stack_rows is not None:
+                    value = stack_rows(key, value)
             td[key] = value
         except Exception:
             super().__setitem__(slice(None) if is_slice else key, old)
