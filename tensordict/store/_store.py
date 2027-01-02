@@ -1044,6 +1044,9 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
                 total_bytes = numel * elem_size
                 if total_bytes > 0:
                     pipe.setrange(self._data_key(kp), total_bytes - 1, b"\x00")
+                elif self._batch_size:
+                    # reads find the entry by this key; nx: never over data
+                    pipe.set(self._data_key(kp), b"", nx=True)
                 meta = {
                     "shape": json.dumps(full_shape),
                     "dtype": _dtype_to_str(value.dtype),
@@ -1565,6 +1568,25 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
             TensorDictStore._new_nested(parent=self, key_prefix=key_path)[idx] = value
             return self
         if not isinstance(value, torch.Tensor) and not self._is_tensor_entry(key_path):
+            if (
+                is_non_tensor(value)
+                and self._batch_size
+                and _non_tensor_write_positions(idx, self._batch_size[0]) != []
+                # the read of a shared value can wait for its lock for ever
+                and not value.is_shared()
+            ):
+                if not self._run_sync(self._aget_metadata(key_path)):
+                    raise KeyError(
+                        f"{type(self).__name__} has no non-tensor entry {key!r}"
+                    )
+                # one value per selected row, as on a TensorDict: raises if the
+                # value does not fit
+                rows = _getitem_batch_size(self._batch_size, idx)
+                value = value.expand(rows)
+                if len(rows) > len(self._batch_size):
+                    # an N-D index, whose positions are flattened
+                    value = value.flatten(0, len(rows) - len(self._batch_size))
+                value = value.tolist()
             # Non-tensor indexed write: RMW on the JSON array
             self._run_sync(self._aset_non_tensor_at(key_path, value, idx))
             return self
@@ -2117,6 +2139,9 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
                 key_path = out._full_key_path(key)
                 if total_bytes > 0:
                     pipe.setrange(out._data_key(key_path), total_bytes - 1, b"\x00")
+                else:
+                    # reads find the entry by this key; nx: never over data
+                    pipe.set(out._data_key(key_path), b"", nx=True)
                 meta = {
                     "shape": json.dumps(full_shape),
                     "dtype": _dtype_to_str(dtype),

@@ -1246,11 +1246,15 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
             pipe = self._client.pipeline()
             # Ensure the full blob is allocated. This comes first: the byte it
             # writes is the last byte of the last element.
-            pipe.setrange(
-                self._data_key(key_path),
-                self._count * row_bytes - 1,
-                b"\x00",
-            )
+            if row_bytes:
+                pipe.setrange(
+                    self._data_key(key_path),
+                    self._count * row_bytes - 1,
+                    b"\x00",
+                )
+            else:
+                # reads find the entry by this key; nx: never over data
+                pipe.set(self._data_key(key_path), b"", nx=True)
             # Write the element at the right offset (zero-fill for other elements)
             pipe.setrange(self._data_key(key_path), pos * row_bytes, raw_bytes)
             pipe.hset(

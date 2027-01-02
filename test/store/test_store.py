@@ -707,6 +707,49 @@ class TestTensorDictStore:
             td.clear_redis()
             td.close()
 
+    @pytest.mark.parametrize(
+        "index", [0, slice(0, 2), torch.tensor([0, 2]), slice(0, 0)]
+    )
+    @pytest.mark.parametrize("batch_size", [[3], [0]])
+    def test_zero_numel_indexed_write(self, store_kwargs, batch_size, index):
+        # #4365: an indexed write of a new entry without elements registered a
+        # key whose reads raise a KeyError
+        if batch_size == [0]:
+            index = slice(None)
+        td = TensorDictStore(batch_size=batch_size, **store_kwargs)
+        try:
+            shape = torch.zeros(batch_size)[index].shape
+            td[index] = {"a": torch.zeros(*shape, 2, 0, dtype=torch.int32)}
+            fresh = TensorDictStore.from_store(td_id=td._td_id, **store_kwargs)
+            try:
+                for reader in (td, fresh):
+                    for result in (reader["a"], reader.to_tensordict()["a"]):
+                        assert result.shape == (*batch_size, 2, 0)
+                        assert result.dtype == torch.int32
+            finally:
+                fresh.close()
+        finally:
+            td.clear_redis()
+            td.close()
+
+    @pytest.mark.parametrize("batch_size,shape", [([3], [0]), ([0], [2]), ([], [0])])
+    def test_zero_numel_from_schema(self, store_kwargs, batch_size, shape):
+        # #4365: from_schema did the same
+        schema = {"a": (shape, torch.int32), ("n", "b"): (shape, torch.float32)}
+        td = TensorDictStore.from_schema(schema, batch_size=batch_size, **store_kwargs)
+        try:
+            fresh = TensorDictStore.from_store(td_id=td._td_id, **store_kwargs)
+            try:
+                for reader in (td, fresh):
+                    assert reader["a"].shape == (*batch_size, *shape)
+                    assert reader["a"].dtype == torch.int32
+                    assert reader["n", "b"].shape == (*batch_size, *shape)
+            finally:
+                fresh.close()
+        finally:
+            td.clear_redis()
+            td.close()
+
     def test_contiguous(self, store_td):
         """contiguous should materialize."""
         tensor = torch.randn(10, 3)
@@ -3712,6 +3755,23 @@ class TestLazyStackedTensorDictStore:
         # Unchanged
         assert torch.allclose(store_td[0]["a"], tds[0]["a"])
 
+    @pytest.mark.parametrize("shape", [(0,), (2, 0)])
+    def test_element_new_zero_numel(self, store_stack, store_kwargs, shape):
+        # #4365: a new key without elements, written to one element, raised a
+        # ResponseError and left a key that no read could find
+        store_td, tds, lazy_td = store_stack
+        store_td[1]["z"] = torch.zeros(4, *shape)
+        fresh = LazyStackedTensorDictStore.from_store(
+            td_id=store_td._td_id, **store_kwargs
+        )
+        try:
+            for reader in (store_td, fresh):
+                assert reader["z"].shape == (5, 4, *shape)
+                assert reader[1]["z"].shape == (4, *shape)
+                assert reader.to_tensordict()["z"].shape == (5, 4, *shape)
+        finally:
+            fresh.close()
+
     # ---- Write: td[tensor_index] = subtd ----
 
     def test_setitem_tensor_index(self, store_stack):
@@ -6398,6 +6458,122 @@ class TestNonTensorIndexing:
             mask = torch.tensor([True, False, False, True, False])
             store.set_at_("label", "z", mask)
             assert [store[i]["label"] for i in range(5)] == ["z", "a", "a", "z", "a"]
+        finally:
+            store.clear_redis()
+            store.close()
+
+    @pytest.mark.parametrize("key", ["s", "blob", ("n", "s")])
+    @pytest.mark.parametrize("method", ["set_at_", "update_at_"])
+    @pytest.mark.parametrize(
+        "index,value",
+        [
+            (0, NonTensorData("z")),
+            (-1, NonTensorData(5)),
+            (1, NonTensorData(None)),
+            (1, NonTensorData({"k": [1]})),
+            (1, NonTensorData([1, 2])),
+            (slice(0, 2), NonTensorStack("y", "z")),
+            (slice(0, 2), NonTensorData("z")),
+            (slice(0, 2), NonTensorData([1, 2], batch_size=[2])),
+            (slice(None, None, 2), NonTensorStack("y", "z")),
+            ([2, 0], NonTensorStack("y", "z")),
+            (torch.tensor([True, False, False, True]), NonTensorStack("y", "z")),
+            (torch.tensor([[0, 1]]), NonTensorData("z")),
+            ([[0, 1]], NonTensorStack("y", "z")),
+            (torch.tensor([[0, 1], [3, 2]]), NonTensorStack("y", "z")),
+        ],
+    )
+    def test_non_tensor_wrapped_write(self, store_kwargs, key, method, index, value):
+        # #4364: set_at_ and update_at_ raised a TypeError for a NonTensorData
+        # or a NonTensorStack
+        td = TensorDict(
+            s=["a", "b", "c", "d"],
+            blob=NonTensorData("e", batch_size=[4]),
+            n=TensorDict(s=["f", "g", "h", "i"], batch_size=[4]),
+            batch_size=[4],
+        )
+        store = TensorDictStore.from_tensordict(td, **store_kwargs)
+        try:
+            for target in (store, td):
+                if method == "set_at_":
+                    assert target.set_at_(key, value, index) is target
+                else:
+                    row = TensorDict(batch_size=value.batch_size).set(key, value)
+                    assert target.update_at_(row, index) is target
+            fresh = TensorDictStore.from_store(td_id=store._td_id, **store_kwargs)
+            try:
+                assert fresh.get(key).tolist() == td.get(key).tolist()
+            finally:
+                fresh.close()
+        finally:
+            store.clear_redis()
+            store.close()
+
+    def test_non_tensor_wrapped_write_two_batch_dims(self, store_kwargs):
+        # #4364: a row along the first batch dim holds one value per element
+        rows = [["a", "b"], ["c", "d"], ["e", "f"]]
+        td = TensorDict(s=NonTensorStack.from_list(rows), batch_size=[3, 2])
+        store = TensorDictStore.from_tensordict(td, **store_kwargs)
+        try:
+            # the store keeps a whole stack of stacks as one value: write it by row
+            store.set_at_("s", td.get("s"), slice(None))
+            store.update_at_(td[1], 0)
+            store.set_at_("s", NonTensorData("z"), torch.tensor([[1, 2]]))
+            assert store["s"].tolist() == [["c", "d"], ["z", "z"], ["z", "z"]]
+        finally:
+            store.clear_redis()
+            store.close()
+
+    @pytest.mark.parametrize(
+        "index", [torch.zeros(3, dtype=torch.bool), slice(0, 0), [], range(0)]
+    )
+    def test_non_tensor_wrapped_write_no_rows(self, store_kwargs, index):
+        # #4364: an index that selects no row still writes nothing
+        td = TensorDict(x=torch.zeros(3), s=["a", "b", "c"], batch_size=[3])
+        store = TensorDictStore.from_tensordict(td, **store_kwargs)
+        try:
+            store.update_at_(td[index], index)
+            store.set_at_("s", NonTensorData("z"), index)
+            store.set_at_("s", NonTensorStack("y", "z"), index)
+            assert store["s"].tolist() == ["a", "b", "c"]
+            # where a tensor index of 2 dims selects rows, it writes them
+            store.set_at_("s", NonTensorData("z"), torch.tensor([[0, 1]]))
+            assert store["s"].tolist() == ["z", "z", "c"]
+        finally:
+            store.clear_redis()
+            store.close()
+
+    @pytest.mark.parametrize(
+        "key,value,index,error",
+        [
+            # the rows do not fit
+            ("s", NonTensorStack("x", "y", "z"), slice(0, 2), RuntimeError),
+            ("s", NonTensorStack("y", "z"), 0, RuntimeError),
+            # no such entry, or a sub-tensordict
+            ("new", NonTensorData("z"), 0, KeyError),
+            ("n", NonTensorData("z"), 0, KeyError),
+        ],
+    )
+    def test_non_tensor_wrapped_write_raises(
+        self, store_kwargs, key, value, index, error
+    ):
+        # #4364: a value that a TensorDict rejects raises and writes nothing
+        td = TensorDict(
+            s=["a", "b", "c"],
+            n=TensorDict(t=["d", "e", "f"], batch_size=[3]),
+            batch_size=[3],
+        )
+        store = TensorDictStore.from_tensordict(td, **store_kwargs)
+        try:
+            with pytest.raises(error):
+                store.set_at_(key, value, index)
+            fresh = TensorDictStore.from_store(td_id=store._td_id, **store_kwargs)
+            try:
+                assert set(fresh.keys(True, True)) == {"s", ("n", "t")}
+                assert fresh["s"].tolist() == ["a", "b", "c"]
+                assert fresh["n", "t"].tolist() == ["d", "e", "f"]
+            finally:
+                fresh.close()
         finally:
             store.clear_redis()
             store.close()
