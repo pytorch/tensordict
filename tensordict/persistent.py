@@ -16,6 +16,7 @@ import tempfile
 import warnings
 import weakref
 from collections import defaultdict
+from collections.abc import MutableMapping
 from functools import cache
 from itertools import chain
 from numbers import Number
@@ -561,8 +562,9 @@ def _zarr_place(store) -> tuple[str, ...]:
     store = getattr(store, "_store_dict", store)  # of a MemoryStore
     if isinstance(store, dict):
         return Path(str(id(store)), path).parts
-    # a zip file, and a store that fsspec opens, have a path
-    name = "root" if isinstance(store, LocalStore) else "path"
+    # a zip file, and a store that fsspec opens, have a path. An FSMap of
+    # fsspec, which is a mapping, has a root
+    name = "root" if isinstance(store, (LocalStore, MutableMapping)) else "path"
     scheme, _, root = str(getattr(store, name, store)).rpartition("://")
     scheme = getattr(getattr(store, "fs", None), "protocol", scheme)
     if scheme not in ("", "file", "local", ("file", "local")):
@@ -4529,16 +4531,19 @@ def _nul_keys(td: TensorDictBase) -> list[tuple[str, ...]]:
 
 def _zarr_files_in(td: TensorDictBase) -> list[PersistentTensorDict]:
     """The zarr tensordicts that ``td`` is, is a view of, or holds, each once. No file is read."""
-    files, todo = {}, [td]
+    files, todo, seen = [], [td], {}
     while todo:
         td = todo.pop()
         if type(td) is not TensorDict:
             td = _unwrap_params(td)
+        if id(td) in seen:
+            continue  # a stack can hold one twice, and a tensordict itself
+        seen[id(td)] = td
         if isinstance(td, TensorDict):
             held = td._tensordict.values()
         elif isinstance(td, PersistentTensorDict):
             if td.backend == "zarr":
-                files[id(td)] = td
+                files.append(td)
             continue
         else:  # a lazy stack or a view
             held = getattr(td, "tensordicts", None) or [getattr(td, "_source", None)]
@@ -4550,7 +4555,7 @@ def _zarr_files_in(td: TensorDictBase) -> list[PersistentTensorDict]:
                 or (is_tensor_collection(value) and not _pass_through(value))
             ):
                 todo.append(value)
-    return list(files.values())
+    return files
 
 
 def _leaf_keys(value, prefix=()):
