@@ -3972,6 +3972,66 @@ class TestZarrWriteOps:
         assert set(reopened.keys(True)) == {"a"}
         assert (reopened["a"] == 1).all()
 
+    @pytest.mark.parametrize("safe", [False, True])
+    @pytest.mark.parametrize(
+        "old,new",
+        [
+            ("n", ("x", "y")),
+            ("n", "x/y"),
+            ("n", ("x", "y", "z")),
+            (("n", "c"), ("x", "y")),
+            ("n", ("s", "y")),
+            ("n", ("n2", "x", "y", "z")),
+            ("a", ("x", "y", "z")),
+            # zarr reads a backslash as "/"
+            ("n", "x\\y"),
+            ("a", "x\\y"),
+            ("a\\", ("a\\", "y")),
+        ],
+        ids=repr,
+    )
+    def test_rename_key_below_array_loses_nothing(self, tmp_path, old, new, safe):
+        # #4457: zarr 3.1.1 and 3.1.2 copied the entry below an array, where no
+        # key shows it, and the entry was deleted
+        td = TensorDict(
+            a=torch.zeros(3),
+            n={"b": torch.ones(3), "c": {"d": torch.ones(3)}},
+            n2={"x": torch.ones(3)},
+            s="text",
+            x=torch.ones(3),
+            batch_size=[3],
+        )
+        ztd = td.to_zarr(tmp_path / "s.zarr")
+        with pytest.raises(ValueError):
+            ztd.rename_key_(old, new, safe=safe)
+        reopened = PersistentTensorDict.from_zarr(tmp_path / "s.zarr", mode="r+")
+        assert (reopened.to_tensordict() == td).all()
+        assert set(reopened.keys(True)) == set(td.keys(True))
+        assert not (tmp_path / "s.zarr" / "x" / "y").exists()
+        # as before: zarr has another error for a tensor right below an array, and
+        # a tensor can make room for the group that holds it
+        with pytest.raises(TypeError):
+            reopened.rename_key_("a", ("x", "y"))
+        reopened.rename_key_("a", ("a", "y", "z"))
+        assert (reopened["a", "y", "z"] == 0).all()
+
+    @pytest.mark.parametrize("key", ["x/y", "x/y/z", "x\\y"])
+    def test_set_group_below_array_raises(self, tmp_path, key):
+        # #4457: with zarr 3.1.1 and 3.1.2, no key showed the new entry
+        td = TensorDict(x=torch.ones(3), batch_size=[3])
+        nested = TensorDict(b=torch.ones(3), batch_size=[3])
+        ztd = td.to_zarr(tmp_path / "s.zarr")
+        with pytest.raises(ValueError):
+            ztd.set(key, nested)
+        with pytest.raises(ValueError):
+            ztd.create_nested(key)
+        reopened = PersistentTensorDict.from_zarr(tmp_path / "s.zarr")
+        assert (reopened.to_tensordict() == td).all()
+        assert [p.name for p in (tmp_path / "s.zarr" / "x").glob("y*")] == []
+        td[key] = nested
+        with pytest.raises(ValueError):
+            td.to_zarr(tmp_path / "s2.zarr")
+
     def test_rename_clash_deep_renames_nothing(self, tmp_path):
         # #2979: a clash two levels down raises before any name is set, as on
         # TensorDict
