@@ -24,7 +24,6 @@ from tensordict import (
     MetaData,
     NonTensorData,
     NonTensorStack,
-    persistent,
     PersistentTensorDict,
     TensorClass,
     TensorDict,
@@ -5027,7 +5026,7 @@ class TestZarrInterop:
                 td.to_zarr("bucket-4446/s.zarr")
             # the root of a remote file system does not hold the local folder
             local = TensorDict.from_zarr("bucket-4446/s.zarr")
-            assert not persistent._changes_source(local, "memory://")
+            assert not tensordict_persistent._changes_source(local, "memory://")
             for target in ("bucket-4446/s.zarr", url):
                 self._check_saved(target, td.to_zarr(target), expected)
         finally:
