@@ -3924,6 +3924,54 @@ class TestZarrWriteOps:
         assert (reopened.to_tensordict() == td).all()
         assert set(reopened.keys(True)) == set(td.keys(True))
 
+    @pytest.mark.parametrize(
+        "old,new",
+        [
+            # zarr cannot write an array at a path that ends in "/"
+            ("a", "n/"),
+            ("a", "x/"),
+            ("a", ("n", "b/")),
+            # one path is the other, or lies in it
+            (("n", "b"), "n/b"),
+            ("n/b", "n"),
+            (("n/", "b"), "n/"),
+            # the store itself
+            (("", "a"), ""),
+            ("n", "n/z"),
+            ("n/", ("n/", "z")),
+            # zarr reads a backslash as "/"
+            (("n", "b"), "n\\b"),
+            ("n", "n\\"),
+            ("\\", "q"),
+        ],
+        ids=repr,
+    )
+    def test_rename_key_slash_path_loses_nothing(self, tmp_path, old, new):
+        # #4331: rename_key_ deleted the entry at the new path, then raised
+        td = TensorDict(
+            a=torch.zeros(3), n={"b": torch.ones(3)}, x=torch.ones(3), batch_size=[3]
+        )
+        ztd = td.to_zarr(tmp_path / "s.zarr")
+        with pytest.raises(KeyError, match="already present|into itself|not found"):
+            ztd.rename_key_(old, new)
+        reopened = PersistentTensorDict.from_zarr(tmp_path / "s.zarr", mode="r+")
+        assert (reopened.to_tensordict() == td).all()
+        assert set(reopened.keys(True)) == set(td.keys(True))
+        # as before: the entry stays where it is
+        reopened.rename_key_("n", ("n", ""))
+        reopened.rename_key_(("n", ""), "n")
+        assert (reopened.to_tensordict() == td).all()
+
+    def test_rename_key_slash_array_below_itself(self, tmp_path):
+        # the error is zarr's own, and its type depends on the zarr version
+        td = TensorDict(a=torch.ones(3), batch_size=[3])
+        ztd = td.to_zarr(tmp_path / "s.zarr")
+        with pytest.raises((TypeError, ValueError)):
+            ztd.rename_key_("a/", ("a/", "y", "z"))
+        reopened = PersistentTensorDict.from_zarr(tmp_path / "s.zarr")
+        assert set(reopened.keys(True)) == {"a"}
+        assert (reopened["a"] == 1).all()
+
     def test_rename_clash_deep_renames_nothing(self, tmp_path):
         # #2979: a clash two levels down raises before any name is set, as on
         # TensorDict
