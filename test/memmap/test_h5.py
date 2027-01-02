@@ -4056,6 +4056,81 @@ class TestH5Serialization:
         out.close()
         assert path.exists()
 
+    @pytest.mark.parametrize(
+        "content,op",
+        [
+            ("unclean", "copy"),
+            ("unclean", "to"),
+            ("unclean", "pickle"),
+            ("truncated", "copy"),
+            ("truncated", "pickle"),
+            ("not_h5", "copy"),
+            ("not_h5", "pickle"),
+            ("other_batch_size", "copy"),
+            ("other_batch_size", "to"),
+        ],
+    )
+    def test_copy_never_empties_file(self, tmp_path, content, op):
+        # #4444: with mode="w", a copy or the load of a pickle emptied a file
+        # that "r+" could not open, or whose arrays the copy then refused
+        path = tmp_path / "s.h5"
+        h5td = PersistentTensorDict(filename=path, mode="w", batch_size=[3])
+        h5td["a"] = torch.arange(3.0)
+        payload = pickle.dumps(h5td)
+        h5td.close()
+        if content == "unclean":
+            # what a killed writer of the "latest" format leaves: a file with
+            # all its data, and a flag that "h5clear -s" resets
+            live = tmp_path / "live.h5"
+            with h5py.File(live, "w", libver="latest", locking=False) as f:
+                f["a"] = np.arange(3.0)
+                f.flush()
+                path.write_bytes(live.read_bytes())
+        elif content == "truncated":
+            path.write_bytes(path.read_bytes()[:-1])
+        elif content == "not_h5":
+            path.write_bytes(b"not an h5 file\n")
+        else:
+            with h5py.File(path, "w") as f:
+                f["a"] = np.arange(5.0)
+        before = path.read_bytes()
+        error = ValueError if content == "other_batch_size" else OSError
+        with pytest.raises(error, match=r"s\.h5") as excinfo:
+            if op == "copy":
+                h5td.copy()
+            elif op == "to":
+                h5td.to("cpu")
+            else:
+                pickle.loads(payload)
+        assert path.read_bytes() == before
+        # the error keeps no handle open: h5py cannot truncate an open file
+        h5py.File(path, "w").close()
+        assert excinfo.value is not None
+
+    def test_unpickle_creates_target_of_dangling_link(self, tmp_path):
+        # #4444: the load of a mode="w" pickle creates the file that a link
+        # points to if it is missing, and must not empty it if it exists
+        path = tmp_path / "s.h5"
+        target = tmp_path / "target.h5"
+        h5td = PersistentTensorDict(filename=path, mode="w", batch_size=[3])
+        h5td["a"] = torch.arange(3.0)
+        payload = pickle.dumps(h5td)
+        h5td.close()
+        path.unlink()
+        try:
+            path.symlink_to(target)
+        except OSError:
+            pytest.skip("cannot create a symlink here")
+        out = pickle.loads(payload)
+        assert not list(out.keys())
+        out["d"] = torch.zeros(3)
+        out.close()
+        before = target.read_bytes()[:-1]
+        target.write_bytes(before)
+        with pytest.raises(OSError, match="truncated file"):
+            pickle.loads(payload)
+        assert target.read_bytes() == before
+
     @pytest.mark.parametrize("mode", ["w", "w-", "x"])
     @pytest.mark.parametrize(
         "content,op",

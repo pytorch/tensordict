@@ -3,6 +3,8 @@
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
 import argparse
+import copy
+import os
 import pickle
 import re
 import threading
@@ -24,6 +26,7 @@ from tensordict import (
     PersistentTensorDict,
     TensorClass,
     TensorDict,
+    UnbatchedTensor,
 )
 from tensordict._td import _SubTensorDict
 from tensordict.base import _is_leaf_nontensor, is_tensor_collection
@@ -4508,6 +4511,76 @@ class TestZarrSerialization:
         )
         assert (stored["a"] == torch.arange(3.0)).all()
         assert (stored["n", "b"] == 1).all()
+
+    @pytest.mark.parametrize(
+        "op", ["copy", "copy.copy", "to", "cpu", "replace", "clone", "stack"]
+    )
+    def test_copy_never_empties_store_with_unbatched(self, tmp_path, op):
+        # #4444: with mode="w", the copy of a tensordict whose UnbatchedTensor
+        # does not fit the batch size deleted every entry of the store
+        pytest.importorskip("zarr", minversion="3")
+        path = str(tmp_path / "s.zarr")
+        ztd = PersistentTensorDict(
+            filename=path, mode="w", backend="zarr", batch_size=[3]
+        )
+        ztd["a"] = torch.arange(3.0)
+        with pytest.warns(UserWarning, match="UnbatchedTensor"):
+            ztd["u"] = UnbatchedTensor(torch.ones(5))
+        ops = {
+            "copy": ztd.copy,
+            "copy.copy": lambda: copy.copy(ztd),
+            "to": lambda: ztd.to("cpu"),
+            "cpu": ztd.cpu,
+            "replace": lambda: ztd.replace(c=torch.zeros(3)),
+            "clone": lambda: ztd.clone(newfile=str(tmp_path / "clone.zarr")),
+            "stack": lambda: lazy_stack([ztd, ztd]).copy(),
+        }
+        with pytest.raises(ValueError, match=r"batch size .*s\.zarr"):
+            ops[op]()
+        assert sorted(ztd.keys()) == ["a", "u"]
+        assert (ztd["a"] == torch.arange(3.0)).all()
+        assert (ztd["u"] == 1).all()
+
+    @pytest.mark.parametrize("content", ["missing", "empty", "truncated"])
+    @pytest.mark.parametrize("as_store", [False, True])
+    def test_copy_never_empties_store_without_metadata(
+        self, tmp_path, content, as_store
+    ):
+        # #4444: with mode="w", a copy deleted the entries of a store whose
+        # root metadata is missing or damaged
+        pytest.importorskip("zarr", minversion="3")
+        from zarr.storage import LocalStore
+
+        root = tmp_path / "s.zarr"
+        ztd = PersistentTensorDict(
+            filename=LocalStore(root) if as_store else str(root),
+            mode="w",
+            backend="zarr",
+            batch_size=[3],
+        )
+        ztd["a"] = torch.arange(3.0)
+        metadata = root / "zarr.json"
+        if content == "missing":
+            metadata.unlink()
+        else:
+            size = 0 if content == "empty" else metadata.stat().st_size // 2
+            os.truncate(metadata, size)
+
+        def files():
+            return {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+        before = files()
+        # FileNotFoundError, or the ValueError of the JSON decoder
+        error = FileNotFoundError if content == "missing" else ValueError
+        with pytest.raises(error, match=r"s\.zarr"):
+            ztd.copy()
+        assert files() == before
+        # a folder that holds nothing gets a new store
+        for p in before:
+            p.unlink()
+        out = ztd.copy()
+        assert not list(out.keys())
+        assert metadata.exists()
 
     @pytest.mark.parametrize("mode", ["w", "w-", "x"])
     def test_copy_of_unreadable_store_follows_mode(self, tmp_path, mode):
