@@ -198,6 +198,10 @@ server allocates each entry with `SETRANGE` and fills it with zeros.
 No tensor data goes through the Python process, but the server
 allocates the full size in its memory at once.
 
+An entry that already exists on the server, under the same `td_id`
+and with the same dtype and shape, keeps its values. To start from
+zeros, call `clear_redis()` on the old store first.
+
 Use it for a replay buffer or another shared buffer whose schema you
 know before you fill it.
 
@@ -238,7 +242,7 @@ as `client` or `td_id`, and options of the Redis client.
 
 Returns:
 
-A new `TensorDictStore` whose entries are zeros.
+A new `TensorDictStore` whose new entries are zeros.
 
 Examples
 
