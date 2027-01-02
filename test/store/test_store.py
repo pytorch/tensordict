@@ -683,6 +683,28 @@ class TestTensorDictStore:
         finally:
             _delete_namespace(prefix, store_kwargs)
 
+    def test_from_schema_existing_entry(self, store_kwargs):
+        # #4454: the allocation set the last byte of an existing entry to zero
+        schema = {"a": ([], torch.float32), ("n", "b"): ([2], torch.int64)}
+        store = TensorDictStore.from_schema(schema, batch_size=[4], **store_kwargs)
+        try:
+            a = torch.tensor([1.0, 2.0, 3.0, 4.0])
+            b = torch.full((4, 2), -1)
+            store["a"] = a
+            store["n", "b"] = b
+            # again with the same size, and with a larger one
+            for size in (4, 6):
+                again = TensorDictStore.from_schema(
+                    schema, batch_size=[size], td_id=store._td_id, **store_kwargs
+                )
+                pad = size - 4
+                assert torch.equal(again["a"], torch.cat([a, a.new_zeros(pad)]))
+                assert torch.equal(again["n", "b"], torch.cat([b, b.new_zeros(pad, 2)]))
+                again.close()
+        finally:
+            store.clear_redis()
+            store.close()
+
     def test_to_tensordict(self, store_td):
         """to_tensordict materializes to a local TensorDict."""
         tensor = torch.randn(10, 3)
@@ -5287,6 +5309,66 @@ class TestLazyStackedTensorDictStore:
             store_td.clear_redis()
             store_td.close()
 
+    def test_view_set_new_key_after_other_store(self, store_kwargs, monkeypatch):
+        # #4454: a store that creates an entry right after another store wrote
+        # the last element set the last byte of that element to zero
+        store_td = LazyStackedTensorDictStore.from_lazy_stack(
+            self._nested_lazy_td(), **store_kwargs
+        )
+        other = LazyStackedTensorDictStore.from_store(
+            td_id=store_td._td_id, **store_kwargs
+        )
+        value = torch.tensor([1.0, 2.0, 3.0])
+        read_meta = store_td._client.hgetall
+
+        async def read_meta_then_other_writes(name):
+            meta = await read_meta(name)
+            other[4].set("z", -value)
+            return meta
+
+        try:
+            monkeypatch.setattr(
+                store_td._client, "hgetall", read_meta_then_other_writes
+            )
+            store_td[0].set("z", value)
+            expected = torch.zeros(5, 3)
+            expected[0] = value
+            expected[4] = -value
+            assert torch.equal(other[:]["z"], expected)
+        finally:
+            store_td.clear_redis()
+            store_td.close()
+            other.close()
+
+    def test_view_set_new_key_failed_write(self, store_kwargs, monkeypatch):
+        # #4454: a first write that failed left a key without metadata, and
+        # every later to_tensordict() raised a KeyError
+        store_td = LazyStackedTensorDictStore.from_lazy_stack(
+            self._nested_lazy_td(), **store_kwargs
+        )
+        pipeline = store_td._client.pipeline
+
+        def failing_pipeline(*args, **kwargs):
+            pipe = pipeline(*args, **kwargs)
+
+            async def execute(*args, **kwargs):
+                raise RuntimeError("no write")
+
+            pipe.execute = execute
+            return pipe
+
+        try:
+            keys = set(store_td.keys())
+            with monkeypatch.context() as patch:
+                patch.setattr(store_td._client, "pipeline", failing_pipeline)
+                with pytest.raises(RuntimeError, match="no write"):
+                    store_td[0].set("z", torch.ones(3))
+            assert set(store_td.keys()) == keys
+            assert set(store_td.to_tensordict().keys()) == keys
+        finally:
+            store_td.clear_redis()
+            store_td.close()
+
     # ---- empty ----
 
     def test_empty_recurse(self, store_kwargs):
@@ -6078,6 +6160,33 @@ class TestNonTensorIndexing:
         finally:
             store.clear_redis()
             store.close()
+
+    @pytest.mark.parametrize("index", [0, slice(0, 2), [0, 1], slice(0, 4, 2)])
+    def test_first_write_after_other_store(self, store_kwargs, monkeypatch, index):
+        # #4454: a store that creates an entry right after another store wrote
+        # the last row set the last byte of that row to zero
+        store = TensorDictStore(batch_size=[4], **store_kwargs)
+        other = TensorDictStore(batch_size=[4], td_id=store._td_id, **store_kwargs)
+        read_keys = store._aget_all_keys
+
+        async def read_keys_then_other_writes():
+            keys = await read_keys()
+            other[3] = {"x": torch.tensor(4.0), "n": {"y": torch.tensor(-1)}}
+            return keys
+
+        try:
+            monkeypatch.setattr(store, "_aget_all_keys", read_keys_then_other_writes)
+            x = torch.tensor([0.0, 0.0, 0.0, 4.0])
+            y = torch.tensor([0, 0, 0, -1])
+            x[index] = 1.0
+            y[index] = 2
+            store[index] = TensorDict(x=x[index], n={"y": y[index]}).auto_batch_size_()
+            assert torch.equal(other["x"], x)
+            assert torch.equal(other["n", "y"], y)
+        finally:
+            store.clear_redis()
+            store.close()
+            other.close()
 
     def test_non_tensor_per_element_read(self, store_kwargs):
         """ISSUE #1: ``store[i]["label"]`` must return the i-th element,

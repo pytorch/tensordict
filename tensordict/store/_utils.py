@@ -19,6 +19,7 @@ from tensordict._indexing import (
 )
 
 __all__ = [
+    "_LUA_ALLOCATE",
     "_LUA_GETRANGES",
     "_LUA_SETRANGES",
     "_bytes_to_tensor",
@@ -62,6 +63,16 @@ for i = 1, #ARGV, 2 do
     redis.call('SETRANGE', key, tonumber(ARGV[i]), ARGV[i + 1])
 end
 return redis.status_reply('OK')
+"""
+
+# ALLOCATE: ARGV = [offset of the last byte of the entry]
+# Extends the entry with zeros up to that byte. Another process can have
+# written the entry already, so a byte that exists is kept (#4454).
+# pcall returns the error of SETRANGE, such as for a too large entry, as it is.
+_LUA_ALLOCATE = """\
+if redis.call('GETRANGE', KEYS[1], ARGV[1], ARGV[1]) == '' then
+    return redis.pcall('SETRANGE', KEYS[1], ARGV[1], '\\0')
+end
 """
 
 

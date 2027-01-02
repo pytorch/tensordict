@@ -81,6 +81,7 @@ from tensordict.store._utils import (  # noqa: F401
     _get_local_idx,
     _getitem_result_shape,
     _is_scattered_index,
+    _LUA_ALLOCATE,
     _LUA_GETRANGES,
     _LUA_SETRANGES,
     _non_tensor_positions,
@@ -1043,7 +1044,7 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
                 )
                 total_bytes = numel * elem_size
                 if total_bytes > 0:
-                    pipe.setrange(self._data_key(kp), total_bytes - 1, b"\x00")
+                    pipe.eval(_LUA_ALLOCATE, 1, self._data_key(kp), total_bytes - 1)
                 meta = {
                     "shape": json.dumps(full_shape),
                     "dtype": _dtype_to_str(value.dtype),
@@ -2013,6 +2014,10 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
         No tensor data goes through the Python process, but the server
         allocates the full size in its memory at once.
 
+        An entry that already exists on the server, under the same ``td_id``
+        and with the same dtype and shape, keeps its values. To start from
+        zeros, call :meth:`clear_redis` on the old store first.
+
         Use it for a replay buffer or another shared buffer whose schema you
         know before you fill it.
 
@@ -2050,7 +2055,7 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
                 as ``client`` or ``td_id``, and options of the Redis client.
 
         Returns:
-            A new :class:`TensorDictStore` whose entries are zeros.
+            A new :class:`TensorDictStore` whose new entries are zeros.
 
         Examples:
             The example needs a Redis server on ``localhost:6379``. The
@@ -2116,7 +2121,9 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
 
                 key_path = out._full_key_path(key)
                 if total_bytes > 0:
-                    pipe.setrange(out._data_key(key_path), total_bytes - 1, b"\x00")
+                    pipe.eval(
+                        _LUA_ALLOCATE, 1, out._data_key(key_path), total_bytes - 1
+                    )
                 meta = {
                     "shape": json.dumps(full_shape),
                     "dtype": _dtype_to_str(dtype),
