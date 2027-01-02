@@ -5477,6 +5477,9 @@ class LinkedList(list):
         # fails.
         is_slice = isinstance(key, slice)
         old = list(self) if is_slice else list.__getitem__(self, key)
+        if is_slice and value is self:
+            # the first write changes it
+            value = old
         super().__setitem__(key, value)
         try:
             td[key] = value
