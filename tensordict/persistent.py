@@ -3546,7 +3546,8 @@ class PersistentTensorDict(
             # the move goes through f"{old_path}_"
             loses = old_path.endswith("/") or name == "." or no_name
         elif parts[: len(new_parts)] != new_parts[: len(parts)]:
-            loses = exists and no_name
+            # h5 cannot move "."
+            loses = exists and (no_name or old_path.rpartition("/")[2] == ".")
         elif len(new_parts) > len(parts):
             # into itself: h5 and zarr refuse it for an array, and h5 moves a soft link
             link = h5 and parts and self.file.get("/" + "/".join(parts), getlink=True)
