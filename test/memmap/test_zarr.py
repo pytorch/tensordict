@@ -9,6 +9,7 @@ import pickle
 import re
 import sys
 import threading
+import uuid
 import warnings
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -5072,6 +5073,21 @@ class TestZarrInterop:
             target = path / group / "q" / "new"
             out = td.to_zarr(StorePath(LocalStore(path), f"{group}/q/new"))
         self._check_saved(target, out, expected)
+
+    def test_save_over_fsmap_source(self):
+        # follow-up of #4446: a save over the FSMap of a remote store
+        fsspec = pytest.importorskip("fsspec")
+        # the memory file system is shared by all threads
+        bucket = f"bucket-{uuid.uuid4().hex}"
+        url = f"memory://{bucket}/s.zarr"
+        try:
+            TensorDict(a=torch.arange(1, 5), batch_size=[4]).to_zarr(url)
+            td = TensorDict.from_zarr(fsspec.get_mapper(url))
+            expected = td.to_tensordict()
+            for target in (fsspec.get_mapper(url), url):
+                self._check_saved(target, td.to_zarr(target), expected)
+        finally:
+            fsspec.filesystem("memory").rm(bucket, recursive=True)
 
     def test_save_over_remote_source(self, tmp_path, monkeypatch):
         # #4446: a local folder with the name of the remote one is another store

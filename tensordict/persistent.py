@@ -16,6 +16,7 @@ import tempfile
 import warnings
 import weakref
 from collections import defaultdict
+from collections.abc import MutableMapping
 from functools import cache
 from itertools import chain
 from numbers import Number
@@ -561,8 +562,9 @@ def _zarr_place(store) -> tuple[str, ...]:
     store = getattr(store, "_store_dict", store)  # of a MemoryStore
     if isinstance(store, dict):
         return Path(str(id(store)), path).parts
-    # a zip file, and a store that fsspec opens, have a path
-    name = "root" if isinstance(store, LocalStore) else "path"
+    # a zip file, and a store that fsspec opens, have a path. An FSMap of
+    # fsspec, which is a mapping, has a root
+    name = "root" if isinstance(store, (LocalStore, MutableMapping)) else "path"
     scheme, _, root = str(getattr(store, name, store)).rpartition("://")
     scheme = getattr(getattr(store, "fs", None), "protocol", scheme)
     if scheme not in ("", "file", "local", ("file", "local")):
