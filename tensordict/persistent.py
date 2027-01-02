@@ -3480,7 +3480,9 @@ class PersistentTensorDict(
         parts = new_parts = []
         overlap = False
         keys = old + new
-        if "" in keys or "." in keys or "/" in "".join(keys):
+        # zarr reads a backslash as "/"
+        slash = "/" if self.backend == "h5" else ("/", "\\")
+        if "" in keys or "." in keys or not set(slash).isdisjoint("".join(keys)):
             parts, new_parts = self._path_parts(old_path), self._path_parts(new_path)
             overlap = all(a == b for a, b in zip(parts, new_parts))
 
@@ -3525,21 +3527,28 @@ class PersistentTensorDict(
             and old[: len(new)] == new
             and self._backend.contains(self.file, old_path)
         ):
-            # a path without a name is the group itself
-            check_delete(not new_path.strip("/"))
+            # a path without a name is the group itself, and a name beside one
+            # that ends in "/" would be inside it
+            check_delete(not new_path or new_path.endswith(slash))
             # the entry replaces the key that holds it, as in TensorDict: move
             # it out of that key before the key is deleted
-            moved_path = new_path.rstrip("/") + "_"
+            moved_path = new_path + "_"
             while self._backend.contains(self.file, moved_path):
                 moved_path += "_"
             self._backend.move(self.file, old_path, moved_path)
             self._backend.delete(self.file, new_path)
             self._forget_nested(new)
             old_path = moved_path
-        if old and len(new) > len(old) and new[: len(old)] == old:
+        if (
+            old
+            and len(new) > len(old)
+            and new[: len(old)] == old
+            # the name beside it would be inside it: the next branch raises
+            and not old_path.endswith(slash)
+        ):
             # the backends cannot move a node inside itself: move it aside
             # first, as TensorDict pops the entry before it sets it
-            moved_path = old_path.rstrip("/") + "_"
+            moved_path = old_path + "_"
             while self._backend.contains(self.file, moved_path):
                 moved_path += "_"
             self._backend.move(self.file, old_path, moved_path)
@@ -3562,7 +3571,9 @@ class PersistentTensorDict(
 
     def _path_parts(self, path: str) -> list[str]:
         """The names on ``path``, from the root of an h5 file, or from this group on zarr."""
-        if self.backend == "h5" and not path.startswith("/"):
+        if self.backend == "zarr":
+            path = path.replace("\\", "/")
+        elif not path.startswith("/"):
             path = f"{self.file.name}/{path}"
         return [part for part in path.split("/") if part not in ("", ".")]
 
