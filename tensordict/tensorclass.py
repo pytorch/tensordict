@@ -10107,6 +10107,7 @@ def _finish_cut_request(connection) -> None:
     """Waits until the process with the shared values has carried out what it got on ``connection``, and closes it.
 
     Otherwise, a write that was cut short could replace the value of a later one.
+    It waits for a minute at most: once on macOS, the end did not arrive.
     """
     # a Windows pipe can't be closed in one direction only
     if os.name != "nt" and not connection.closed:
@@ -10116,7 +10117,7 @@ def _finish_cut_request(connection) -> None:
                 sender.settimeout(None)
                 sender.shutdown(socket.SHUT_WR)
                 # the answer, and then the end, as no other request can come
-                while sender.recv(1 << 16):
+                while connection.poll(60) and sender.recv(1 << 16):
                     pass
         except OSError as err:
             if err.errno is None:
