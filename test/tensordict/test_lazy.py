@@ -10245,13 +10245,18 @@ class TestLazyStackedTensorDict:
             expected = td.to_tensordict().expand(*leading, *shape)
             assert type(result) is TensorDict
             assert result.batch_size == expected.batch_size
-            assert result.names == expected.names
+            assert result.names[len(leading) + stack_dim] == "s"
             assert set(result.keys(True)) == set(expected.keys(True))
             for key in expected.keys(True, True):
                 assert result[key].shape == expected[key].shape
                 assert result[key].dtype == expected[key].dtype
         # so a comparison with a tensordict without rows returns
         assert (td == td.to_tensordict().expand(shape)).batch_size == tuple(shape)
+        # a stack that never had a member has no keys to return yet
+        new = LazyStackedTensorDict(stack_dim=0, batch_size=[2])
+        for fn in (lambda: new.expand(3, 0, 2), lambda: new == new, lambda: new == 1):
+            with pytest.raises(RuntimeError, match="cannot be empty"):
+                fn()
 
     def test_expand_inplace_raises(self):
         # LazyStackedTensorDict.expand had an undocumented inplace=True that

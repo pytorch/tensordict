@@ -604,8 +604,8 @@ class TestNonTensorData:
         empty = td[none].lock_()
         assert empty.batch_size == batch_size
         for other in (None, 1, torch.ones(())):
-            result = op(empty, empty.clone() if other is None else other)
-            expected = op(td, td.clone() if other is None else other)[none]
+            result = op(empty, empty if other is None else other)
+            expected = op(td, td if other is None else other)[none]
             entry, expected_entry = result.get("name"), expected.get("name")
             assert is_non_tensor(entry) == is_non_tensor(expected_entry)
             assert isinstance(entry, torch.Tensor) == isinstance(
@@ -929,6 +929,23 @@ class TestNonTensorData:
         assert entry.tolist() == expected["x"].tolist()
         assert entry.device == torch.device("cpu")
         assert td.lock_().expand(shape).get("name").is_locked
+
+    def test_expand_stack_no_rows_names(self):
+        # #4464: the names stay, as those of a tensordict do
+        stack = NonTensorStack(stack_dim=0, batch_size=[2], names=["n"])
+        assert stack.expand(3, 0, 2).names == [None, None, "n"]
+
+    def test_stack_no_rows_vmap_raises(self):
+        # #4464: torch.vmap over the rows hides the stack dim. These calls keep
+        # their error there, as their results would have a wrong batch size
+        rows = NonTensorStack(NonTensorStack("a", "b"), NonTensorStack("c", "d"))
+        for stack, fn in (
+            (rows[0], lambda u: u.expand(0)),
+            (rows[:0, :0], lambda u: u < 1),
+            (rows[:0, :0], lambda u: u < u),
+        ):
+            with pytest.raises(RuntimeError, match="cannot be empty"):
+                torch.vmap(fn)(stack)
 
     def test_expand_rejected_shape_raises(self):
         # The shapes that torch.Tensor.expand rejects raise a RuntimeError, as
