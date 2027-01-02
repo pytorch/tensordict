@@ -83,6 +83,12 @@ THREAD_UNSAFE_TESTS = (
         ),
     ),
     (
+        "sets a signal handler, which works in the main thread only, or the default timeout of all sockets",
+        (
+            "test/tensordict/test_nontensor.py::TestNonTensorData::test_shared_list_after_interrupted_slow_write",
+        ),
+    ),
+    (
         "sets a tensordict mode that is process-wide (interaction type, composite_lp_aggregate, ...)",
         (
             "test/nn/test_nn.py::TestInteractionType::test_process_wide_default",
