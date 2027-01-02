@@ -4919,13 +4919,11 @@ class TestZarrInterop:
 
     def test_save_below_source_twice(self, tmp_path):
         # #4446: the open tensordict does not know the group of the first save
-        from zarr.storage import LocalStore, StorePath
-
         path, td, check = self._save_over(tmp_path)
         for _ in range(2):
             for source in (td, TensorDict.from_zarr(path)):
                 source[:2].to_zarr(path / "new")
-                source["n"].to_zarr(StorePath(LocalStore(path), "n/new"))
+                source["n"].to_zarr(path / "n" / "new")
                 source.to_zarr(path / "copy")
                 left = TensorDict.from_zarr(path / "new")
                 assert left["a"].tolist() == [1, 2]
