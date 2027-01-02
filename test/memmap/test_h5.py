@@ -7284,7 +7284,9 @@ def test_dataset_kwargs(tmpdir):
 def _state_0_13(td):
     """The state of ``td`` as TensorDict 0.13 pickled it."""
     state = td.__getstate__()
-    state["kwargs"] = state.pop("_dataset_kwargs")
+    kwargs = state.pop("_dataset_kwargs")
+    # a nested tensordict did not get the options of its file
+    state["kwargs"] = kwargs if state["group_name"] == "/" else {}
     # 0.13 and earlier had only the h5 backend, and named none
     for name in (
         "_backend",
@@ -7331,7 +7333,8 @@ def test_pickle_from_before_0_14(tmp_path, mode):
         loaded["a"] = torch.zeros(3, dtype=torch.int64)
         loaded["n"]["b"] = torch.zeros(3)
         loaded["n", "c"] = torch.zeros(3)
-        assert loaded.file["n/c"].compression == "gzip"
+        loaded["d"] = torch.zeros(3)
+        assert loaded.file["d"].compression == "gzip"
         # a new pickle has the state of this release
         payload = pickle.dumps(loaded)
         loaded.close()
