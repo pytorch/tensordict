@@ -1082,6 +1082,7 @@ class TestNonTensorData:
             ([["a", "b", "c"], ["d", "e", "f"]], slice(None), [["A"] * 3, ["B"] * 3]),
             # a value can be a list
             ([["a", "b"], ["c", "d"]], slice(None), [[["A"], ["B"]], [["C"], 1]]),
+            ([["a", "b"], ["c", "d"]], slice(None), [[["A"], ["B"]], [["C"], ["D"]]]),
             ([[["a", "b"]] * 2] * 2, 0, [["A", "B"], ["C", "D"]]),
             ([[["a", "b"]] * 2] * 2, slice(None), [[["A", "B"]] * 2, [["C", "D"]] * 2]),
         ],
@@ -1109,7 +1110,12 @@ class TestNonTensorData:
         assert td[(-1,) * td.batch_dims]["s"] == ("v", "w")
 
     @pytest.mark.parametrize(
-        "rows", [["a", "b", "c"], [["a", "b"], ["c", "d"], ["e", "f"]]]
+        "rows",
+        [
+            ["a", "b", "c"],
+            [["a", "b"], ["c", "d"]],
+            [["a", "b"], ["c", "d"], ["e", "f"]],
+        ],
     )
     def test_linked_list_written_into_itself(self, rows):
         # #4442: the tensordict kept its order, and the list did not
