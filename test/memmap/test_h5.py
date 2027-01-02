@@ -4107,12 +4107,14 @@ class TestH5Serialization:
         h5py.File(path, "w").close()
         assert excinfo.value is not None
 
-    def test_unpickle_creates_target_of_dangling_link(self, tmp_path):
+    @pytest.mark.parametrize("as_bytes", [False, True])
+    def test_unpickle_creates_target_of_dangling_link(self, tmp_path, as_bytes):
         # #4444: the load of a mode="w" pickle creates the file that a link
         # points to if it is missing, and must not empty it if it exists
         path = tmp_path / "s.h5"
         target = tmp_path / "target.h5"
-        h5td = PersistentTensorDict(filename=path, mode="w", batch_size=[3])
+        filename = os.fsencode(path) if as_bytes else path
+        h5td = PersistentTensorDict(filename=filename, mode="w", batch_size=[3])
         h5td["a"] = torch.arange(3.0)
         payload = pickle.dumps(h5td)
         h5td.close()

@@ -533,7 +533,7 @@ def _reopen(open_with, mode, filename):
                     err.args = (f"{err} (file: {filename})",)
                 # the frames of the traceback would keep the failed open alive
                 raise err.with_traceback(None)
-        path = str(filename)
+        path = filename if isinstance(filename, bytes) else str(filename)
         # "w-" refuses a link to a missing file, which "w" creates
         if mode == "w" and (os.path.exists(path) or not os.path.islink(path)):
             try:
