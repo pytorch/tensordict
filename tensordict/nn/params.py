@@ -38,6 +38,7 @@ from tensordict._tensorcollection import TensorCollection
 from tensordict._torch_func import TD_HANDLED_FUNCTIONS
 from tensordict.base import (
     _default_is_leaf,
+    _get_state_dict_metadata,
     _is_leaf_nontensor,
     _is_tensor_collection,
     _NESTED_TENSORS_AS_LISTS,
@@ -1916,7 +1917,7 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
             Parameter containing:
             tensor([1., 1.], dtype=torch.float64, requires_grad=True)
         """
-        _metadata = getattr(state_dict, "_metadata", None)
+        _metadata = _get_state_dict_metadata(state_dict)
         has_non_tensor = False
         if not assign and from_flatten is not False and _metadata is not None:
             # A loop, not any(): every load that has _metadata runs it.
