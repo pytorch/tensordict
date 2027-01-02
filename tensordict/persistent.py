@@ -567,7 +567,7 @@ def _zarr_place(store) -> tuple[str, ...]:
     scheme = getattr(getattr(store, "fs", None), "protocol", scheme)
     if scheme not in ("", "file", "local", ("file", "local")):
         # a remote store: a relative path, which no local folder has
-        return Path(root.strip("/"), path).parts
+        return Path("remote", root.strip("/"), path).parts
     return Path(os.path.realpath(Path(root, path))).parts
 
 
