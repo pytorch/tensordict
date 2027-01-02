@@ -1236,7 +1236,6 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
 
         # Key doesn't exist yet — need to register and upload
         if not raw_meta:
-            await self._client.sadd(self._keys_registry_key, key_path)
             # Create as homogeneous with this single element
             value = value.contiguous().cpu()
             raw_bytes = _tensor_to_bytes(value)
@@ -1263,6 +1262,8 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
                     "layout": "stack",
                 },
             )
+            # in the same transaction: a key without metadata breaks every read
+            pipe.sadd(self._keys_registry_key, key_path)
             await pipe.execute()
             self._layouts[key_path] = "stack"
             if self._meta_cache is not None:

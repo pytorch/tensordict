@@ -5340,6 +5340,35 @@ class TestLazyStackedTensorDictStore:
             store_td.close()
             other.close()
 
+    def test_view_set_new_key_failed_write(self, store_kwargs, monkeypatch):
+        # #4454: a first write that failed left a key without metadata, and
+        # every later to_tensordict() raised a KeyError
+        store_td = LazyStackedTensorDictStore.from_lazy_stack(
+            self._nested_lazy_td(), **store_kwargs
+        )
+        pipeline = store_td._client.pipeline
+
+        def failing_pipeline(*args, **kwargs):
+            pipe = pipeline(*args, **kwargs)
+
+            async def execute(*args, **kwargs):
+                raise RuntimeError("no write")
+
+            pipe.execute = execute
+            return pipe
+
+        try:
+            keys = set(store_td.keys())
+            with monkeypatch.context() as patch:
+                patch.setattr(store_td._client, "pipeline", failing_pipeline)
+                with pytest.raises(RuntimeError, match="no write"):
+                    store_td[0].set("z", torch.ones(3))
+            assert set(store_td.keys()) == keys
+            assert set(store_td.to_tensordict().keys()) == keys
+        finally:
+            store_td.clear_redis()
+            store_td.close()
+
     # ---- empty ----
 
     def test_empty_recurse(self, store_kwargs):
