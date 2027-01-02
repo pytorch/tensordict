@@ -3550,9 +3550,8 @@ class PersistentTensorDict(
             loses = exists and no_name
         elif len(new_parts) > len(parts):
             # into itself: h5 and zarr refuse it for an array, and h5 moves a soft link
-            loses = not array and not (
-                h5 and hasattr(self.file.get(old_path, getlink=True), "path")
-            )
+            link = h5 and parts and self.file.get("/" + "/".join(parts), getlink=True)
+            loses = not array and not hasattr(link, "path")
         else:
             # the entry goes with the deleted one, unless this group holds it open
             loses = exists and (
@@ -3612,7 +3611,11 @@ class PersistentTensorDict(
             from h5py import h5t
 
             try:
-                if isinstance(value, np.ndarray):
+                if array.dtype.kind == "O":
+                    # h5py converts bytes to the strings of the entry
+                    if getattr(value, "dtype", array.dtype).kind in "biufc":
+                        return
+                elif isinstance(value, np.ndarray):
                     dtype = h5t.py_create(value.dtype)
                     if h5t.find(dtype, array.id.get_type()) is None:
                         return
@@ -4124,7 +4127,12 @@ class PersistentTensorDict(
                     # #3823: a string dataset that h5py wrote takes the strings
                     if not (
                         non_tensor
-                        and self._backend.write_strings(self.file, key, original)
+                        and self._backend.write_strings(
+                            self.file,
+                            key,
+                            original,
+                            partial(self._check_h5_owner, parts),
+                        )
                     ):
                         raise
             else:
@@ -4154,7 +4162,7 @@ class PersistentTensorDict(
                     # #4293: zarr reads the path without its empty parts: it
                     # names the group itself or another entry
                     raise ValueError(error)
-                if self._leaves_group(parts):
+                if self._leaves_group(parts) and not self._storage_is_read_only():
                     raise KeyError(f"key {parts} not found in {type(self).__name__}.")
                 warnings.warn(
                     "Replacing an array with another one is inefficient. "

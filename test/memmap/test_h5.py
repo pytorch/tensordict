@@ -2794,8 +2794,9 @@ class TestH5Serialization:
             file.create_group("n")
         h5td = PersistentTensorDict.from_h5(tmp_path / "file.h5", batch_size=[2])
         value = NonTensorData(np.array([b"qq", b"rr"]), batch_size=[2])
-        with pytest.raises(KeyError, match="not found"):
-            h5td["n"].set_(("", "s"), value)
+        for key in (("", "s"), ("/", "s")):
+            with pytest.raises(KeyError, match="not found"):
+                h5td["n"].set_(key, value)
         assert h5td.file["s"][()].tolist() == [b"ab", b"cd"]
         h5td.close()
 
