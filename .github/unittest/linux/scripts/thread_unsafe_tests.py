@@ -45,8 +45,6 @@ THREAD_UNSAFE_TESTS = (
         "torch.compile and torch.export keep process-wide state (dynamo guards and caches, the proxy mode stack)",
         (
             "test/compile/test_compile.py::*",
-            "test/nn/test_nn.py::TestTDSequence::test_probtdseq_compiled_*",
-            "test/nn/test_nn.py::TestTDSequence::test_probtdseq_nested_last_compiled*",
             "test/tensordict/test_packed.py::TestCompile::*",
             "test/tensordict/test_packed.py::TestGrad::test_after_fake_mode",
             "test/tensordict/test_nontensor.py::TestNonTensorData::test_export_load_list_input",
