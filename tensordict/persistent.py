@@ -21,6 +21,7 @@ from itertools import chain
 from numbers import Number
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, overload, Type, TYPE_CHECKING
+from urllib.parse import urlsplit
 
 import numpy as np
 import tensordict.base as _td_base
@@ -537,13 +538,12 @@ def _reopen(open_with, mode):
     return open_with(mode)
 
 
-def _zarr_place(store, *, emptied: bool = False) -> tuple:
+def _zarr_place(store, *, emptied: bool = False) -> tuple | None:
     """Where ``store``, a path or a zarr store, lies, in parts: the same for each way to write it.
 
-    Raises a ``FileNotFoundError`` if nothing is there, for a kind of store that
-    is not checked, and with ``emptied`` if zarr refuses to empty ``store``.
+    Returns ``None`` for a store that is neither a local folder nor in memory,
+    and with ``emptied`` if zarr refuses to empty ``store``. Opens nothing.
     """
-    import zarr
     from zarr.storage import (
         FsspecStore,
         LocalStore,
@@ -553,32 +553,64 @@ def _zarr_place(store, *, emptied: bool = False) -> tuple:
     )
 
     if emptied and getattr(store, "read_only", False):
-        raise FileNotFoundError
-    if isinstance(store, dict):
+        return None
+    if isinstance(store, (str, Path)):
+        url = urlsplit(str(store))
+        drive = Path(store).drive[:1].lower()
+        if url.netloc or url.query or url.fragment:
+            return None
+        if url.scheme not in ("", "file", drive):
+            return None
+        store = LocalStore(url.path if url.scheme == "file" else store)
+    elif isinstance(store, dict):
         store = MemoryStore(store)
-    elif isinstance(store, (str, Path)) and "://" not in str(store):
-        store = LocalStore(store)
-    elif not isinstance(store, (StorePath, zarr.abc.store.Store)):  # a URL
-        store = zarr.open_group(store, mode="r").store_path
     path = ""
     if isinstance(store, StorePath):
         store, path = store.store, store.path
     while isinstance(store, WrapperStore):
         store = store._store
     if isinstance(store, MemoryStore):
-        return (id(store._store_dict), *PurePosixPath(path).parts)
+        # a ManagedMemoryStore is a folder of a dict that it shares
+        prefix = getattr(store, "path", "")
+        return (id(store._store_dict), *PurePosixPath(prefix, path).parts)
     if isinstance(store, LocalStore):
         folder = Path(store.root, path)
-    elif isinstance(store, FsspecStore):
+    elif isinstance(store, FsspecStore) and store.fs.protocol in (
+        "file",
+        ("file", "local"),
+    ):
         folder = Path(store.path, path)
-        fs = getattr(store.fs, "sync_fs", store.fs)
-        if "file" not in (fs.protocol, *fs.protocol):
-            return (fs, *folder.parts)
     else:
-        raise FileNotFoundError
+        return None
     if emptied and os.path.islink(folder):
-        raise FileNotFoundError
+        return None
     return ("", *Path(os.path.realpath(folder)).parts)
+
+
+def _empties_source(file, filename) -> bool:
+    """Whether a new zarr store at ``filename`` deletes what the zarr group ``file`` reads."""
+    import zarr
+
+    target = _zarr_place(filename, emptied=True)
+    source = _zarr_place(file.store_path)
+    if target is None or source is None:
+        return False
+    n = min(len(target), len(source))
+    if target[:n] != source[:n]:
+        return False
+    # what the store holds now, in the part that would be emptied
+    node = zarr.open_group(file.store_path, mode="r", use_consolidated=False)
+    for name in target[n:]:
+        if isinstance(node, zarr.Array) or name not in node:
+            return False
+        node = node[name]
+    nodes = [node]
+    if isinstance(node, zarr.Group):
+        nodes = [child for _, child in node.members(None)]
+    if file.metadata.consolidated_metadata is None:
+        return bool(nodes)
+    # only the chunks are read from the store
+    return any(getattr(node, "nchunks_initialized", 0) for node in nodes)
 
 
 def _cached_nested(nested):
@@ -1505,28 +1537,15 @@ class _ZarrBackend(_PersistentBackend):
         )
 
     def check_keeps(self, td, filename) -> None:
-        import zarr
-
-        file = td.file
         try:
-            target = _zarr_place(filename, emptied=True)
-            source = _zarr_place(file.store_path)
-            n = min(len(target), len(source))
-            if target[:n] != source[:n]:
-                return
-            # what the store holds now, in the part that would be emptied
-            node = zarr.open_group(file.store_path, mode="r", use_consolidated=False)
-            for name in target[n:]:
-                node = node[name]
-        except (KeyError, FileNotFoundError):
-            return  # nothing is there
-        nodes = [node]
-        if isinstance(node, zarr.Group):
-            nodes = [child for _, child in node.members(None)]
-        if file.metadata.consolidated_metadata is not None:
-            # only the chunks are read from the store
-            nodes = [node for node in nodes if getattr(node, "nchunks_initialized", 0)]
-        if nodes:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                empties = _empties_source(td.file, filename)
+        except Exception:
+            # such as no store there any more, or damaged metadata: the save
+            # goes on as it did without this check
+            return
+        if empties:
             raise RuntimeError(
                 "Cannot save a tensordict over the zarr store that it reads from "
                 f"({filename}): the store would be emptied before its values are "
@@ -2677,7 +2696,8 @@ class PersistentTensorDict(
             # raises before an existing file is emptied (#4090)
             for key in _nul_keys(source):
                 opener.path(key, new=True)
-        for td in _files_in(source):
+        # once for each file, however many of its rows a stack holds
+        for td in {id(td): td for td in _files_in(source)}.values():
             if td.backend == backend:
                 opener.check_keeps(td, filename)
         file = opener.open_new_file(filename, metadata)

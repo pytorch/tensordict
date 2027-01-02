@@ -4796,7 +4796,7 @@ class TestZarrInterop:
             spellings.append("folder/s.zarr")
         if through == "url":
             pytest.importorskip("fsspec")
-            spellings += [url, f"{url}/n"]
+            spellings += [url, f"{url}/n", f"file://{tmp_path.as_posix()}"]
         monkeypatch.chdir(tmp_path)
         td = TensorDict.from_zarr(
             {"path": path, "link": tmp_path / "link", "url": url}[through]
@@ -4838,10 +4838,77 @@ class TestZarrInterop:
             assert left.batch_size == data.batch_size
             assert set(left.keys()) == set(data.keys())
             assert (left == data).all()
+        # rows of a store with only zeros, and a folder that is not zarr's
+        path = tmp_path / "z.zarr"
+        TensorDict(a=torch.zeros(3), batch_size=[3]).to_zarr(path)
+        (path / "other").mkdir()
+        (path / "other" / "file").write_text("x")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            TensorDict.from_zarr(path)[:2].to_zarr(path)
+        assert TensorDict.from_zarr(path)["a"].tolist() == [0, 0]
         # below the source, where it has nothing
         path, td, check = self._save_over(tmp_path)
         assert td.to_zarr(path / "c")["a"].tolist() == [1, 2, 3, 4]
         check()
+
+    @pytest.mark.parametrize("mode", ["r", "r+"])
+    @pytest.mark.parametrize("kind", ["array", "damaged", "empty_file", "group"])
+    @pytest.mark.parametrize("url", [False, True])
+    def test_save_over_other_store(self, tmp_path, kind, url, mode):
+        # #4446: what the destination holds does not matter to the check
+        import zarr
+
+        def other(name):
+            path = tmp_path / name
+            if kind == "array":
+                zarr.save_array(str(path), np.arange(3))
+            elif kind == "group":
+                TensorDict(b=torch.ones(3)).to_zarr(path)
+            else:
+                path.mkdir()
+                (path / "zarr.json").write_text("{" if kind == "damaged" else "")
+            return f"file://{path.as_posix()}" if url else path
+
+        _, td, check = self._save_over(tmp_path, mode)
+        try:
+            td.to_tensordict().to_zarr(other("first.zarr"))
+        except FileNotFoundError:
+            pytest.skip("this zarr cannot overwrite a file:// store")
+        td.to_zarr(other("o.zarr"))
+        saved = TensorDict.from_zarr(tmp_path / "o.zarr")
+        assert set(saved.keys()) == {"a", "s", "n"}
+        assert saved["a"].tolist() == [1, 2, 3, 4]
+        check()
+
+    @pytest.mark.parametrize("mode", ["r", "r+"])
+    def test_save_into_folder_of_own_array(self, tmp_path, mode):
+        # #4446: nothing of the source is there
+        path, td, check = self._save_over(tmp_path, mode)
+        for _ in range(2):
+            td["n"].to_zarr(path / "a" / "x")
+            saved = TensorDict.from_zarr(path / "a" / "x")
+            assert (saved["b"] == 1).all()
+            check()
+
+    @pytest.mark.parametrize("mode", ["r", "r+"])
+    def test_save_between_managed_memory_stores(self, mode):
+        # #4446: the stores of one name share a dict, each below its own path
+        managed = getattr(
+            pytest.importorskip("zarr.storage"), "ManagedMemoryStore", None
+        )
+        if managed is None:
+            pytest.skip("this zarr has no ManagedMemoryStore")
+        source = managed(f"save_{mode}", path="top/source")
+        TensorDict(a=torch.ones(3)).to_zarr(source)
+        td = TensorDict.from_zarr(source, mode=mode)
+        for _ in range(2):
+            sibling = managed(f"save_{mode}", path="top/other")
+            assert td.to_zarr(sibling)["a"].tolist() == [1, 1, 1]
+        for path in ("top/source", "top"):
+            with pytest.raises(RuntimeError, match="store that it reads from"):
+                td.to_zarr(managed(f"save_{mode}", path=path))
+        assert td["a"].tolist() == [1, 1, 1]
 
     @pytest.mark.parametrize("nested", [False, True])
     def test_clone_without_newfile(self, tmp_path, nested):
