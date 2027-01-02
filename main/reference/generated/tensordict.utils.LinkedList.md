@@ -10,6 +10,9 @@ A list of the values of a non-tensor entry that writes item assignments back to 
 [`NonTensorStack`](tensordict.NonTensorStack.html#tensordict.NonTensorStack), and so does
 [`tolist()`](tensordict.TensorDictBase.tolist.html#tensordict.TensorDictBase.tolist) with `as_linked_list=True`.
 Setting an item (`values[0] = "z"`) writes the value to the tensordict.
+`sort` and `reverse` reorder the list only and keep it linked, so a
+later item assignment goes to the row at that position in the tensordict.
+`sorted(values)` gives a list of its own.
 The methods that change the length of the list (`append`, `extend`,
 `insert`, `pop`, `remove`, `clear` and `del`) change the list
 only, and unlink it from the tensordict: later item assignments no longer
