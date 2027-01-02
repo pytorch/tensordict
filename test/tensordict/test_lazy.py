@@ -10250,6 +10250,9 @@ class TestLazyStackedTensorDict:
             for key in expected.keys(True, True):
                 assert result[key].shape == expected[key].shape
                 assert result[key].dtype == expected[key].dtype
+        # -1 has no meaning for a new dim, as in torch
+        with pytest.raises(RuntimeError):
+            td.expand(-1, *shape)
         # so a comparison with a tensordict without rows returns
         assert (td == td.to_tensordict().expand(shape)).batch_size == tuple(shape)
         # a stack that never had a member has no keys to return yet

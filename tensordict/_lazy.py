@@ -5906,7 +5906,7 @@ class LazyStackedTensorDict(TensorDictBase):
             ]
         else:
             tds = self.tensordicts
-        if not tds and not self._is_vmapped:
+        if not tds and not self._is_vmapped and min(shape) >= 0:
             # no member to expand: the stack has none, or its only one is dropped
             if self._is_non_tensor:
                 result = self._reshape_empty(shape)

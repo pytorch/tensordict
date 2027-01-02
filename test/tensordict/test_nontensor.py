@@ -936,6 +936,10 @@ class TestNonTensorData:
         # #4464: the names stay, as those of a tensordict do
         stack = NonTensorStack(stack_dim=0, batch_size=[2], names=["n"])
         assert stack.expand(3, 0, 2).names == [None, None, "n"]
+        # -1 has no meaning for a new dim, as in torch
+        for bad in (NonTensorStack("a"), NonTensorStack()):
+            with pytest.raises(RuntimeError):
+                bad.expand(-1, 0)
 
     def test_stack_no_rows_vmap_raises(self):
         # #4464: torch.vmap over the rows hides the stack dim. These calls keep
