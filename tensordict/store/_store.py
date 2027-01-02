@@ -748,7 +748,8 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
 
         shape = json.loads(meta["shape"])
         dtype = _str_to_dtype(meta["dtype"])
-        if self._meta_cache is not None:
+        # another store can still give an entry without bytes its real shape
+        if self._meta_cache is not None and data:
             self._meta_cache[key_path] = (shape, dtype)
         tensor = _bytes_to_tensor(data, shape, dtype)
         if self._device is not None:
@@ -818,7 +819,7 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
                     continue
                 shape = json.loads(meta["shape"])
                 dtype = _str_to_dtype(meta["dtype"])
-                if self._meta_cache is not None:
+                if self._meta_cache is not None and data:
                     self._meta_cache[kp] = (shape, dtype)
                 tensor = _bytes_to_tensor(data, shape, dtype)
             if self._device is not None:
@@ -1045,6 +1046,16 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
                 total_bytes = numel * elem_size
                 if total_bytes > 0:
                     pipe.eval(_LUA_ALLOCATE, 1, self._data_key(kp), total_bytes - 1)
+                elif (
+                    self._batch_size
+                    and (
+                        type(idx) is int or type(idx) is slice and idx.step in (None, 1)
+                    )
+                    and full_shape[: len(self._batch_size)] == [*self._batch_size]
+                ):
+                    # reads find the entry by this key; nx: never over data. Only
+                    # for the indices whose full_shape is right.
+                    pipe.set(self._data_key(kp), b"", nx=True)
                 meta = {
                     "shape": json.dumps(full_shape),
                     "dtype": _dtype_to_str(value.dtype),
@@ -2124,6 +2135,9 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
                     pipe.eval(
                         _LUA_ALLOCATE, 1, out._data_key(key_path), total_bytes - 1
                     )
+                else:
+                    # reads find the entry by this key; nx: never over data
+                    pipe.set(out._data_key(key_path), b"", nx=True)
                 meta = {
                     "shape": json.dumps(full_shape),
                     "dtype": _dtype_to_str(dtype),
