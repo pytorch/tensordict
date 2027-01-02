@@ -11,6 +11,10 @@ attributes, so that [`from_zarr()`](tensordict.TensorDictBase.from_zarr.html#ten
 names of nested tensordicts: see its note. Requires `zarr>=3.1.1`.
 See [Save and load tensordicts](../../saving.html#saving).
 
+A tensordict that reads from the store at `filename` is read into
+memory first, so it must fit there. If such a save is interrupted, the
+data that it has not written yet is lost.
+
 For a lazy stack, only the keys that [`keys()`](tensordict.TensorDictBase.keys.html#tensordict.TensorDictBase.keys) lists, the keys
 that every stacked tensordict has, are written: the other keys are
 dropped without a warning, as by [`to_tensordict()`](tensordict.TensorDictBase.to_tensordict.html#tensordict.TensorDictBase.to_tensordict).

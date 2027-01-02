@@ -141,7 +141,9 @@ nested key. Defaults to `"."`.
 Writes a dict or a tensordict to a new HDF5 file or Zarr store and returns it opened.
 
 The file is created, or truncated if it exists, and the result is open
-for reading and writing.
+for reading and writing. An input that reads from the zarr store at
+`filename` is read into memory first, so it must fit there. If such a
+save is interrupted, the data that it has not written yet is lost.
 
 Parameters:
 
