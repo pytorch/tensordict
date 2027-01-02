@@ -4840,7 +4840,6 @@ class TestZarrInterop:
             lambda: "./s.zarr/",
             lambda: "missing/../s.zarr",
             lambda: LocalStore("s.zarr"),
-            lambda: StorePath(LocalStore(tmp_path), "s.zarr"),
             lambda: path / "n",
         ]
         if through == "link":
@@ -4854,7 +4853,10 @@ class TestZarrInterop:
             pytest.importorskip("fsspec")
             source = f"file://{path.as_posix()}"
         else:
-            spellings.append(lambda: tmp_path)
+            spellings += [
+                lambda: StorePath(LocalStore(tmp_path), "s.zarr"),
+                lambda: tmp_path,
+            ]
         monkeypatch.chdir(tmp_path)
         for spelling in spellings:
             self._open_own(tmp_path)
