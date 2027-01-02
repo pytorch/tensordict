@@ -2014,9 +2014,9 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
         No tensor data goes through the Python process, but the server
         allocates the full size in its memory at once.
 
-        An entry that already exists on the server, under the same ``td_id``,
-        keeps its values. To start from zeros, call :meth:`clear_redis` on the
-        old store first.
+        An entry that already exists on the server, under the same ``td_id``
+        and with the same dtype and shape, keeps its values. To start from
+        zeros, call :meth:`clear_redis` on the old store first.
 
         Use it for a replay buffer or another shared buffer whose schema you
         know before you fill it.
