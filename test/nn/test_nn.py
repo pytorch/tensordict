@@ -5358,7 +5358,10 @@ class TestTDSequence:
         data = self._stale_input().set("obs", torch.ones(2, 1)).lock_()
         torch._dynamo.reset()
         for call in (policy.log_prob, torch.compile(policy.log_prob, backend="eager")):
-            with pytest.raises(RuntimeError, match="Cannot modify locked"):
+            with (
+                torch.no_grad(),
+                pytest.raises(RuntimeError, match="Cannot modify locked"),
+            ):
                 call(data)
             result = call(data.copy())
             torch.testing.assert_close(result, Normal(3.0, 1.0).log_prob(data["x"]))
