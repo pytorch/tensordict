@@ -2701,6 +2701,105 @@ class TestH5Serialization:
         reopened.close()
 
     @pytest.mark.parametrize(
+        "sub,old,new",
+        [
+            # two keys for one entry
+            (None, ("n", "b"), "n/b"),
+            (None, "a", "a/"),
+            # the new key holds the old one
+            (None, "n/b", "n"),
+            (None, ("n", "b"), "n/"),
+            (None, ("n/", "b"), "n/"),
+            # the old key holds the new one
+            (None, "n", "n/z"),
+            (None, "n/", ("n/", "z")),
+            # a key that h5 reads from the root of the file (#4327)
+            ("n", ("", "n"), "new"),
+            ("n", "/n", "new"),
+        ],
+        ids=repr,
+    )
+    def test_rename_key_overlapping_paths_loses_nothing(self, tmp_path, sub, old, new):
+        # #4331: the keys do not show that one path is the other or lies in it:
+        # rename_key_ deleted the entry
+        td = TensorDict(a=torch.zeros(3), n={"b": torch.ones(3)}, batch_size=[3])
+        h5td = td.to_h5(tmp_path / "file.h5")
+        with pytest.raises(KeyError, match="already present|into itself"):
+            (h5td[sub] if sub else h5td).rename_key_(old, new)
+        h5td.close()
+        reopened = PersistentTensorDict.from_h5(tmp_path / "file.h5")
+        assert (reopened.to_tensordict() == td).all()
+        assert set(reopened.keys(True)) == set(td.keys(True))
+        # as before: it stays where it is, or it replaces the group that held it
+        reopened.rename_key_("n", ("n", ""))
+        assert (reopened.to_tensordict() == td).all()
+        reopened["n"].rename_key_("b", "/n")
+        assert (reopened["n"] == 1).all()
+        reopened.close()
+
+    @pytest.mark.parametrize(
+        "sub,key",
+        [
+            (None, ("n", "", "a")),
+            (None, ("n", "/", "a")),
+            ("n", ("", "a")),
+            ("n", ("/", "a")),
+        ],
+        ids=repr,
+    )
+    def test_write_empty_key_part_keeps_root_entry(self, tmp_path, sub, key):
+        # #4333: h5 reads "/a" from the root of the file: the write went there
+        td = TensorDict(
+            a=torch.zeros(3),
+            s=NonTensorStack("p", "q", "r"),
+            n={"a": torch.ones(3)},
+            batch_size=[3],
+        )
+        root = td.to_h5(tmp_path / "file.h5")
+        h5td = root[sub] if sub else root
+        v = torch.full((3,), 7.0)
+        strings = NonTensorStack("x", "y", "z")
+        with pytest.raises(KeyError, match="not found"):
+            h5td.set_(key, v)
+        with pytest.raises(KeyError, match="not found"):
+            h5td.set(key, v, inplace=True)
+        with pytest.raises(KeyError, match="not found"):
+            h5td.update({key: v}, inplace=True)
+        with pytest.raises(KeyError, match="not found"):
+            h5td.set_((*key[:-1], "s"), strings)
+        if sub:
+            with pytest.raises(KeyError, match="not found"):
+                h5td.set_at_(key, 7.0, 0)
+            with pytest.raises(KeyError, match="not found"):
+                h5td.fill_(key, 7.0)
+            with pytest.raises(KeyError, match="not found"):
+                h5td.set(key, v)
+        # a value that does not fit keeps the error of h5py
+        with pytest.raises(TypeError, match="broadcast"):
+            h5td.set_(key, torch.zeros(3, 2))
+        with pytest.raises(OSError, match="conversion path"):
+            h5td.set_(key, torch.zeros(3, dtype=torch.complex64))
+        root.close()
+        reopened = PersistentTensorDict.from_h5(tmp_path / "file.h5")
+        assert (reopened.to_tensordict() == td).all()
+        assert set(reopened.keys(True)) == set(td.keys(True))
+        reopened.close()
+
+    def test_write_empty_key_part_keeps_foreign_strings(self, tmp_path):
+        # #4333: as above, for the strings of another tool
+        import h5py
+
+        with h5py.File(tmp_path / "file.h5", "w") as file:
+            file["s"] = np.array([b"ab", b"cd"])
+            file.create_group("n")
+        h5td = PersistentTensorDict.from_h5(tmp_path / "file.h5", batch_size=[2])
+        value = NonTensorData(np.array([b"qq", b"rr"]), batch_size=[2])
+        with pytest.raises(KeyError, match="not found"):
+            h5td["n"].set_(("", "s"), value)
+        assert h5td.file["s"][()].tolist() == [b"ab", b"cd"]
+        h5td.close()
+
+    @pytest.mark.parametrize(
         "key",
         [
             ("", "a"),

@@ -16,7 +16,7 @@ import tempfile
 import warnings
 import weakref
 from collections import defaultdict
-from functools import cache
+from functools import cache, partial
 from itertools import chain
 from numbers import Number
 from pathlib import Path
@@ -267,11 +267,11 @@ class _PersistentBackend:
     def encode_non_tensor(self, value):
         raise NotImplementedError
 
-    def write_strings(self, file, key, value) -> bool:
+    def write_strings(self, file, key, value, check=None) -> bool:
         """Writes ``value`` into the string array ``key`` that another tool wrote, if it can.
 
         Called only after the in-place write of a whole non-tensor entry
-        raised. Returns whether it wrote.
+        raised. Returns whether it wrote. Calls ``check`` before it writes.
         """
         return False
 
@@ -1144,7 +1144,7 @@ class _H5Backend(_PersistentBackend):
             return None
         return metadata
 
-    def write_strings(self, file, key, value) -> bool:
+    def write_strings(self, file, key, value, check=None) -> bool:
         # #3823: h5py cannot write the opaque payload of encode_non_tensor
         # into a string dataset that h5py wrote, but writes the strings
         try:
@@ -1205,6 +1205,8 @@ class _H5Backend(_PersistentBackend):
                 )
             ):
                 return False
+        if check is not None:
+            check()
         node[()] = data
         if isinstance(data, bytes) and data.endswith(b"\0"):
             data = self.encode_non_tensor(data)
@@ -3459,6 +3461,8 @@ class PersistentTensorDict(
         new = _unravel_key_to_tuple(new_key)
         old_path = self._process_key(old)
         new_path = self._process_key(new, new=True)
+        if any("/" in part or part in ("", ".") for part in old + new):
+            self._check_rename_paths(old, new, old_path, new_path)
         if (
             old
             and new
@@ -3510,6 +3514,65 @@ class PersistentTensorDict(
         if old:
             self._forget_nested(old)
 
+    def _path_parts(self, path: str) -> list[str]:
+        """The names on ``path``, from the root of an h5 file, or from this group on zarr."""
+        if self.backend == "h5" and not path.startswith("/"):
+            path = f"{self.file.name}/{path}"
+        return [part for part in path.split("/") if part not in ("", ".")]
+
+    def _check_rename_paths(self, old, new, old_path, new_path) -> None:
+        """Raises if the move would lose an entry, as the keys do not show how their paths overlap (#4327, #4331)."""
+        h5 = self.backend == "h5"
+        if (
+            # without a delete, the move leaves the entry as it is
+            (old_path == new_path and not (all(old) and all(new)))
+            or old == new
+            # zarr refuses the path
+            or (not h5 and "." in old_path.split("/"))
+            or not self._backend.contains(self.file, old_path)
+            or self._storage_is_read_only()
+        ):
+            return
+        array = self._backend.is_array(self._get_array(old, None))
+        exists = self._backend.contains(self.file, new_path)
+        group = self._path_parts("")
+        parts, new_parts = self._path_parts(old_path), self._path_parts(new_path)
+        name = new_path.rpartition("/")[2]
+        # zarr cannot write an array at a path that ends in "/"
+        no_name = not h5 and array and not name
+        if old[: len(new)] == new:
+            # the move goes through f"{new_path}_", beside the key it replaces
+            loses = name in ("", ".") or (h5 and parts == new_parts)
+        elif new[: len(old)] == old:
+            # the move goes through f"{old_path}_"
+            loses = old_path.endswith("/") or name == "." or no_name
+        elif parts[: len(new_parts)] != new_parts[: len(parts)]:
+            loses = exists and no_name
+        elif len(new_parts) > len(parts):
+            # into itself: h5 and zarr refuse it for an array, and h5 moves a soft link
+            loses = not array and not (
+                h5 and hasattr(self.file.get(old_path, getlink=True), "path")
+            )
+        else:
+            # the entry goes with the deleted one, unless this group holds it open
+            loses = exists and (
+                old_path.startswith("/")
+                or not len(new_parts) <= len(group) < len(parts)
+            )
+        if loses:
+            raise KeyError(
+                f"key {new_path} already present in TensorDict."
+                if exists
+                else f"Cannot move the key {old_path} into itself, to {new_path}."
+            )
+
+    def _leaves_group(self, key: tuple) -> bool:
+        """Whether h5 reads the tuple ``key``, whose first part is empty, outside of this group."""
+        if self.backend != "h5" or len(key) == 1 or key[0].strip("/"):
+            return False
+        group = self._path_parts("")
+        return self._path_parts("/".join(key))[: len(group)] != group
+
     def _forget_nested(self, key: tuple) -> None:
         """Drops the cached nested tensordicts at or under ``key``, whose node has moved or gone.
 
@@ -3532,9 +3595,46 @@ class PersistentTensorDict(
             elif key[: len(cached)] == cached:
                 self._nested_tensordicts[cached]._drop_nested(key[len(cached) :])
 
+    def _check_h5_owner(self, key: tuple, value=None, idx=None, array=None) -> None:
+        """Raises if h5 would write ``key``, with an empty part, into an entry that it does not name (#4333).
+
+        Not for a ``value`` that ``array``, the entry that h5 finds, cannot
+        take: h5py raises its own error before it writes.
+        """
+        if (
+            self.backend != "h5"
+            or len(key) == 1
+            or all(part.strip("/") for part in key)
+            or self._storage_is_read_only()
+        ):
+            return
+        if array is not None:
+            from h5py import h5t
+
+            try:
+                if isinstance(value, np.ndarray):
+                    dtype = h5t.py_create(value.dtype)
+                    if h5t.find(dtype, array.id.get_type()) is None:
+                        return
+                row = np.broadcast_to(0, array.shape)[self._process_index(idx, array)]
+                np.empty(row.shape, array.dtype)[...] = value
+            except (TypeError, ValueError, IndexError, OSError):
+                return
+        # raises the KeyError of an empty part
+        owner = self._nested_owner(key)
+        if self._leaves_group(key) or not is_tensor_collection(owner):
+            raise KeyError(f"key {key} not found in {type(self).__name__}.")
+
     # Override: writes the arrays without reading them.
     def _fill_(self, key: tuple[str, ...], value: float | bool) -> None:
         md = self._get_metadata(key)
+        # a string is left as it is
+        if (
+            "array" in md
+            and self._leaves_group(key)
+            and not self._storage_is_read_only()
+        ):
+            raise KeyError(f"key {key} not found in {type(self).__name__}.")
         if md.get("array"):
             self._backend.write_full(self._get_array(key), value)
         else:
@@ -3876,7 +3976,10 @@ class PersistentTensorDict(
                 and inplace
                 and idx is None
                 and self._backend.write_strings(
-                    self.file, self._process_key(_unravel_key_to_tuple(key)), original
+                    self.file,
+                    self._process_key(_unravel_key_to_tuple(key)),
+                    original,
+                    partial(self._check_h5_owner, _unravel_key_to_tuple(key)),
                 )
             ):
                 raise
@@ -3995,7 +4098,11 @@ class PersistentTensorDict(
                     "writes a stack of different non-tensor values as a whole. "
                     "Set the entry with inplace=False instead."
                 )
-            elif stack or (
+            if stack:
+                self._check_h5_owner(parts)
+            elif self._backend.is_array(array):
+                self._check_h5_owner(parts, value, idx, array)
+            if stack or (
                 idx is None
                 and isinstance(value, _ZarrNonTensorPayload)
                 and self._backend._non_tensor_marker(array) is not None
@@ -4047,6 +4154,8 @@ class PersistentTensorDict(
                     # #4293: zarr reads the path without its empty parts: it
                     # names the group itself or another entry
                     raise ValueError(error)
+                if self._leaves_group(parts):
+                    raise KeyError(f"key {parts} not found in {type(self).__name__}.")
                 warnings.warn(
                     "Replacing an array with another one is inefficient. "
                     "Consider using different names or populating in-place using `inplace=True`."
