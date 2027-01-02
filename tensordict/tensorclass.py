@@ -10108,19 +10108,16 @@ def _finish_cut_request(connection, timeout=60) -> None:
     """Waits until the process with the shared values has carried out what it got on ``connection``, and closes it.
 
     Otherwise, a write that was cut short could replace the value of a later one.
-    It waits for ``timeout`` seconds at most: once on macOS, the end did not arrive.
     """
     # a Windows pipe can't be closed in one direction only
     if os.name != "nt" and not connection.closed:
         try:
             with socket.socket(fileno=os.dup(connection.fileno())) as sender:
-                # not the timeout of socket.setdefaulttimeout()
-                sender.settimeout(None)
                 sender.shutdown(socket.SHUT_WR)
-                # the answer, and then the end, as no other request can come
-                wait = multiprocessing.connection.wait
-                while wait([sender], timeout) and sender.recv(1 << 16):
-                    pass
+                # Either the answer comes, which the process sends once it is done,
+                # or the end, if it got no whole request. With Python 3.15 on macOS,
+                # the end can fail to come: so there is a limit
+                multiprocessing.connection.wait([sender], timeout)
         except OSError as err:
             if err.errno is None:
                 # not one of the connection: a signal handler raised it
