@@ -2714,6 +2714,11 @@ class TestH5Serialization:
             # a key that h5 reads from the root of the file (#4327)
             ("n", ("", "n"), "new"),
             ("n", "/n", "new"),
+            ("n", ("", "n"), ""),
+            # "." names the group that it follows
+            ("n", ("b",), (".", "b")),
+            (None, "n", (".", "n", "b")),
+            (None, ("n", "."), "a"),
         ],
         ids=repr,
     )

@@ -3934,6 +3934,9 @@ class TestZarrWriteOps:
             # one path is the other, or lies in it
             (("n", "b"), "n/b"),
             ("n/b", "n"),
+            (("n/", "b"), "n/"),
+            # the store itself
+            (("", "a"), ""),
             ("n", "n/z"),
         ],
         ids=repr,

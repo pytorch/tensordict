@@ -3475,13 +3475,26 @@ class PersistentTensorDict(
         new = _unravel_key_to_tuple(new_key)
         old_path = self._process_key(old)
         new_path = self._process_key(new, new=True)
-        # with "/" in a key part, or an empty part, one path can be the other, or
-        # lie in it, although the keys do not show it
+        # with "/" in a key part, or a part that is "" or ".", one path can be the
+        # other, or lie in it, although the keys do not show it (#4331)
         parts = new_parts = []
         overlap = False
-        if "" in old + new or "/" in "".join(old + new):
+        keys = old + new
+        if "" in keys or "." in keys or "/" in "".join(keys):
             parts, new_parts = self._path_parts(old_path), self._path_parts(new_path)
             overlap = all(a == b for a, b in zip(parts, new_parts))
+
+        def check_delete(loses):
+            # raise before the delete of new_path: the entry would go with it, or
+            # the move after it would fail. h5 cannot move a path that ends in
+            # ".", and zarr cannot write an array at one that ends in "/"
+            if self.backend == "h5":
+                loses = loses or old_path.rpartition("/")[2] == "."
+            elif new_path.endswith("/"):
+                loses = loses or self._backend.is_array(self._get_array(old))
+            if loses and not self._storage_is_read_only():
+                raise KeyError(f"key {new_path} already present in TensorDict.")
+
         if (
             old
             and new
@@ -3501,18 +3514,7 @@ class PersistentTensorDict(
             and self._backend.contains(self.file, new_path)
             and self._backend.contains(self.file, old_path)
         ):
-            if (
-                overlap
-                # zarr cannot write an array at a path that ends in "/"
-                or (
-                    self.backend == "zarr"
-                    and new_path.endswith("/")
-                    and self._backend.is_array(self._get_array(old))
-                )
-            ) and not self._storage_is_read_only():
-                # #4331: the delete below would take the entry with it, or the
-                # move after it would raise
-                raise KeyError(f"key {new_path} already present in TensorDict.")
+            check_delete(overlap)
             # the backends refuse to move onto an existing node (rename_key_
             # has checked safe): overwrite it, as TensorDict does
             self._backend.delete(self.file, new_path)
@@ -3523,6 +3525,8 @@ class PersistentTensorDict(
             and old[: len(new)] == new
             and self._backend.contains(self.file, old_path)
         ):
+            # a path without a name is the group itself
+            check_delete(not new_path.strip("/"))
             # the entry replaces the key that holds it, as in TensorDict: move
             # it out of that key before the key is deleted
             moved_path = new_path.rstrip("/") + "_"
