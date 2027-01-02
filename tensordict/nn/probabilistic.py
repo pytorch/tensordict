@@ -2053,11 +2053,7 @@ class ProbabilisticTensorDictSequential(TensorDictSequential):
             RuntimeError: if the sequence has no probabilistic module.
         """
         if not self.return_composite:
-            runs_last = (
-                tensordict_out is None
-                and not is_compiling()
-                and self._last_runs_modules
-            )
+            runs_last = tensordict_out is None and self._last_runs_modules
             tensordict_out = self.get_dist_params(tensordict, tensordict_out, **kwargs)
             if runs_last:
                 # Its own modules before its distribution compute the parameters
