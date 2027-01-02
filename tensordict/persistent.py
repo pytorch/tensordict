@@ -19,7 +19,7 @@ from collections import defaultdict
 from functools import cache
 from itertools import chain
 from numbers import Number
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable, overload, Type, TYPE_CHECKING
 
 import numpy as np
@@ -40,6 +40,7 @@ from tensordict._td import (
 )
 from tensordict._td_memmap import (
     _format_metadata,
+    _is_same_folder,
     _TOP_LEVEL_SAVE,
     _warn_if_reserved_entry_name,
 )
@@ -199,6 +200,9 @@ class _PersistentBackend:
 
     def open_new_file(self, filename, metadata: dict | None = None):
         raise NotImplementedError
+
+    def check_keeps(self, td, filename) -> None:
+        """Raises if :meth:`open_new_file` would empty what ``td``, a file of this backend, reads (#4446)."""
 
     def new_temp_filename(self) -> str:
         """A new path for a clone that was given no destination."""
@@ -533,6 +537,56 @@ def _reopen(open_with, mode):
     return open_with(mode)
 
 
+def _zarr_place(store, *, emptied: bool = False) -> tuple:
+    """Where ``store``, a path or a zarr store, lies, in parts: the same for each way to write it.
+
+    With ``emptied``, raises a ``FileNotFoundError`` if nothing is there, or if
+    zarr refuses to empty it.
+    """
+    import zarr
+    from zarr.storage import (
+        FsspecStore,
+        LocalStore,
+        MemoryStore,
+        StorePath,
+        WrapperStore,
+        ZipStore,
+    )
+
+    if emptied and getattr(store, "read_only", False):
+        raise FileNotFoundError
+    if isinstance(store, dict):
+        store = MemoryStore(store)
+    elif isinstance(store, (str, Path)) and os.path.isdir(store):
+        store = LocalStore(store)
+    elif not isinstance(store, (StorePath, zarr.abc.store.Store)):
+        # a URL, or a path with nothing there
+        store = zarr.open_group(store, mode="r").store_path
+    path = ""
+    if isinstance(store, StorePath):
+        store, path = store.store, store.path
+    while isinstance(store, WrapperStore):
+        store = store._store
+    if isinstance(store, MemoryStore):
+        return (id(store._store_dict), *PurePosixPath(path).parts)
+    if isinstance(store, LocalStore):
+        folder = Path(store.root, path)
+    elif isinstance(store, ZipStore):
+        if emptied and (store._is_open or store._zmode != "w"):
+            raise FileNotFoundError
+        folder = Path(store.path, path)
+    elif isinstance(store, FsspecStore):
+        folder = Path(store.path, path)
+        fs = getattr(store.fs, "sync_fs", store.fs)
+        if "file" not in (fs.protocol, *fs.protocol):
+            return (fs, *folder.parts)
+    else:
+        return (store, *PurePosixPath(path).parts)
+    if emptied and os.path.islink(folder):
+        raise FileNotFoundError
+    return ("", *Path(os.path.realpath(folder)).parts)
+
+
 def _cached_nested(nested):
     """Yields the tensordicts of the cache ``nested`` and of the caches below it."""
     for td in nested.values():
@@ -594,6 +648,16 @@ class _H5Backend(_PersistentBackend):
         import h5py
 
         return h5py.File(filename, "w", locking=self.locking)
+
+    def check_keeps(self, td, filename) -> None:
+        # HDF5 refuses to empty an open file
+        if not td.file and _is_same_folder(str(td.filename), str(filename)):
+            raise RuntimeError(
+                f"Cannot save a tensordict over its own h5 file ({filename}) "
+                "after close(): its values can no longer be read, and the file "
+                "would be emptied. Open the file again, and save a copy of it, "
+                "for example copy = td.to_tensordict(); td.close(); copy.to_h5(path)."
+            )
 
     def close(self, file) -> None:
         if not hasattr(file, "close"):
@@ -1445,6 +1509,36 @@ class _ZarrBackend(_PersistentBackend):
             use_consolidated=False,
             attributes=_zarr_metadata_attributes(metadata),
         )
+
+    def check_keeps(self, td, filename) -> None:
+        import zarr
+
+        file = td.file
+        try:
+            target = _zarr_place(filename, emptied=True)
+            source = _zarr_place(file.store_path)
+            n = min(len(target), len(source))
+            if target[:n] != source[:n]:
+                return
+            # what the store holds now, in the part that would be emptied
+            node = zarr.open_group(file.store_path, mode="r", use_consolidated=False)
+            for name in target[n:]:
+                node = node[name]
+        except (KeyError, FileNotFoundError):
+            return  # nothing is there
+        nodes = [node]
+        if isinstance(node, zarr.Group):
+            nodes = [child for _, child in node.members(None)]
+        if file.metadata.consolidated_metadata is not None:
+            # only the values are read from the store
+            nodes = [node for node in nodes if getattr(node, "size", 0)]
+        if nodes:
+            raise RuntimeError(
+                "Cannot save a tensordict over the zarr store that it reads from "
+                f"({filename}): the store would be emptied before its values are "
+                "read. Save it to another path. Or save a copy, for example "
+                "td.to_tensordict().to_zarr(path)."
+            )
 
     def finalize(self, file) -> None:
         """Consolidates the store metadata once a bulk write is complete."""
@@ -2589,6 +2683,9 @@ class PersistentTensorDict(
             # raises before an existing file is emptied (#4090)
             for key in _nul_keys(source):
                 opener.path(key, new=True)
+        for td in _files_in(source):
+            if td.backend == backend:
+                opener.check_keeps(td, filename)
         file = opener.open_new_file(filename, metadata)
 
         # let's make a tensordict first
@@ -4196,6 +4293,7 @@ class PersistentTensorDict(
                     "with a new PersistentTensorDict instance."
                 )
                 newfile = self._backend.new_temp_filename()
+            self._backend.check_keeps(self, newfile)
             f_dest = self._backend.open_new_file(newfile)
             f_src = self.file
             # is_leaf=_is_leaf_nontensor ensures non-tensor entries are copied too
@@ -4396,6 +4494,25 @@ def _nul_keys(td: TensorDictBase) -> list[tuple[str, ...]]:
     # h5 and zarr in a local folder can't hold such a key; other stores raise
     # at the write
     return []
+
+
+def _files_in(td: TensorDictBase):
+    """Yields each h5 and zarr tensordict that ``td`` is, is a view of, or holds. No file is read."""
+    td = _unwrap(td)
+    if isinstance(td, PersistentTensorDict):
+        yield td
+        return
+    from tensordict._lazy import LazyStackedTensorDict
+
+    if isinstance(td, TensorDict):
+        held = td._tensordict.values()
+    elif isinstance(td, LazyStackedTensorDict):
+        held = td.tensordicts
+    else:  # a view, a TensorDictParams
+        held = [getattr(td, name, None) for name in ("_source", "_param_td")]
+    for value in held:
+        if is_tensor_collection(value) and not _pass_through(value):
+            yield from _files_in(value)
 
 
 def _leaf_keys(value, prefix=()):

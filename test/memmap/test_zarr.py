@@ -5,6 +5,7 @@
 import argparse
 import pickle
 import re
+import sys
 import threading
 import warnings
 from collections import OrderedDict
@@ -4684,6 +4685,174 @@ class TestZarrInterop:
         # the cloned store is loadable on its own with the right batch size
         reload = TensorDict.from_zarr(tmp_path / "clone.zarr")
         assert reload.batch_size == torch.Size([3, 4])
+
+    @staticmethod
+    def _save_over(tmp_path, mode="r"):
+        # a store, its tensordict, and a check that the store still has its data
+        data = TensorDict(
+            {"a": torch.arange(1, 5), "s": "text", "n": {"b": torch.ones(4, 2)}},
+            batch_size=[4],
+        )
+        path = tmp_path / "s.zarr"
+        data.to_zarr(path)
+
+        def check():
+            left = TensorDict.from_zarr(path)
+            assert left["a"].tolist() == [1, 2, 3, 4]
+            assert left["s"] == "text"
+            assert (left["n", "b"] == 1).all()
+
+        return path, TensorDict.from_zarr(path, mode=mode), check
+
+    @pytest.mark.parametrize("mode", ["r", "r+"])
+    @pytest.mark.parametrize("save", ["to_zarr", "from_dict", "clone"])
+    def test_save_over_source_raises(self, tmp_path, save, mode):
+        # #4446: the store was emptied before it was read, so it held zeros or
+        # nothing after the save
+        path, td, check = self._save_over(tmp_path, mode)
+        calls = {
+            "to_zarr": lambda td, path: td.to_zarr(path),
+            "from_dict": lambda td, path: PersistentTensorDict.from_dict(
+                td, path, backend="zarr"
+            ),
+            "clone": lambda td, path: td.clone(newfile=path),
+        }
+        for source in (td, td["n"]):
+            with pytest.raises(RuntimeError, match="store that it reads from"):
+                calls[save](source, path)
+            check()
+        # the ways out
+        assert calls[save](td, tmp_path / "new.zarr")["a"].tolist() == [1, 2, 3, 4]
+        td.to_tensordict().to_zarr(path)
+        check()
+        # a nested group over another part of its store
+        td = TensorDict.from_zarr(path, mode=mode)
+        assert calls[save](td["n"], path / "a")["b"].eq(1).all()
+
+    @pytest.mark.parametrize("mode", ["r", "r+"])
+    @pytest.mark.parametrize(
+        "source",
+        [
+            lambda td: td[:2],
+            lambda td: td["n"][1],
+            lambda td: {"x": {"y": td["n"]}},
+            lambda td: TensorDict(x=td[:2], batch_size=[2]),
+            lambda td: TensorDict(batch_size=[4]).update(td),
+            lambda td: lazy_stack([td["n"].to_tensordict(), td["n"]]),
+            lambda td: TensorDict(x=lazy_stack([td, td]), batch_size=[2]),
+            lambda td: _NestedData(
+                a=torch.ones(4),
+                n=_NestedData(a=torch.ones(4), n=td["n"], batch_size=[4]),
+                batch_size=[4],
+            ),
+            lambda td: TensorDictParams(
+                TensorDict(x=td["n"], batch_size=[4]), no_convert=True
+            ),
+        ],
+        ids=[
+            "slice",
+            "row",
+            "dict",
+            "slice_in_td",
+            "update",
+            "stack",
+            "stack_in_td",
+            "tensorclass",
+            "params",
+        ],
+    )
+    def test_save_part_or_holder_over_source_raises(self, tmp_path, source, mode):
+        # #4446
+        path, td, check = self._save_over(tmp_path, mode)
+        with pytest.raises(RuntimeError, match="store that it reads from"):
+            PersistentTensorDict.from_dict(source(td), path, backend="zarr")
+        check()
+
+    @pytest.mark.parametrize("through", ["path", "link", "url"])
+    def test_save_over_source_spelled_otherwise_raises(
+        self, tmp_path, through, monkeypatch
+    ):
+        # #4446
+        from zarr.storage import LocalStore, StorePath, WrapperStore
+
+        path, _, check = self._save_over(tmp_path)
+        url = f"file://{path.as_posix()}"
+        spellings = [
+            "s.zarr",
+            "./s.zarr/",
+            "sub/../s.zarr",
+            LocalStore("s.zarr"),
+            StorePath(LocalStore(tmp_path), "s.zarr"),
+            WrapperStore(LocalStore(path)),
+            path / "n",
+            StorePath(LocalStore(path), "n"),
+            tmp_path,
+        ]
+        if through == "link":
+            if sys.platform == "win32":
+                pytest.skip("Windows needs a permission to make links")
+            (tmp_path / "link").symlink_to(path)
+            (tmp_path / "folder").symlink_to(tmp_path)
+            spellings.append("folder/s.zarr")
+        if through == "url":
+            pytest.importorskip("fsspec")
+            spellings += [url, f"{url}/n"]
+        (tmp_path / "sub").mkdir()
+        monkeypatch.chdir(tmp_path)
+        td = TensorDict.from_zarr(
+            {"path": path, "link": tmp_path / "link", "url": url}[through]
+        )
+        for spelling in spellings:
+            with pytest.raises(RuntimeError, match="store that it reads from"):
+                td.to_zarr(spelling)
+            check()
+
+    @pytest.mark.parametrize("mode", ["r", "r+"])
+    def test_save_over_shared_memory_store_raises(self, mode):
+        # #4446
+        from zarr.storage import MemoryStore, StorePath
+
+        entries = {}
+        store = MemoryStore(entries)
+        TensorDict(a=torch.ones(3), n={"b": torch.ones(3)}).to_zarr(store)
+        td = TensorDict.from_zarr(store, mode=mode)
+        for target in (store, entries, MemoryStore(entries), StorePath(store, "n")):
+            with pytest.raises(RuntimeError, match="store that it reads from"):
+                td.to_zarr(target)
+            assert td["a"].tolist() == td["n", "b"].tolist() == [1, 1, 1]
+        # a store that only holds the same data
+        copy = MemoryStore(dict(entries))
+        assert td.to_zarr(copy)["n", "b"].tolist() == [1, 1, 1]
+
+    def test_save_over_source_zip_raises(self, tmp_path):
+        # #4446: opening a zip store with mode "w" empties its file
+        from zarr.storage import ZipStore
+
+        path = tmp_path / "s.zip"
+        TensorDict(a=torch.ones(3)).to_zarr(ZipStore(path, mode="w")).close()
+        td = TensorDict.from_zarr(ZipStore(path, mode="r"))
+        with pytest.raises(RuntimeError, match="store that it reads from"):
+            td.to_zarr(ZipStore(path, mode="w"))
+        assert td["a"].tolist() == [1, 1, 1]
+        td.close()
+
+    def test_save_over_source_nothing_lost(self, tmp_path):
+        # #4446: these saves were right before, and still are
+        path = tmp_path / "s.zarr"
+        for data in (
+            TensorDict(batch_size=[3]),
+            TensorDict(n=TensorDict(batch_size=[3]), batch_size=[3]),
+            TensorDict(a=torch.ones(0, 2), batch_size=[0]),
+        ):
+            data.to_zarr(path)
+            TensorDict.from_zarr(path).to_zarr(path)
+            left = TensorDict.from_zarr(path)
+            assert left.batch_size == data.batch_size
+            assert set(left.keys()) == set(data.keys())
+        # below the source, where it has nothing
+        path, td, check = self._save_over(tmp_path)
+        assert td.to_zarr(path / "c")["a"].tolist() == [1, 2, 3, 4]
+        check()
 
     @pytest.mark.parametrize("nested", [False, True])
     def test_clone_without_newfile(self, tmp_path, nested):
