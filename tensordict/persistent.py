@@ -4288,9 +4288,13 @@ class PersistentTensorDict(
         state.pop("_last_op_queue", None)
         return state
 
-    # Override: reopens the file, and reads the pickles of TensorDict 0.14.
+    # Override: reopens the file, and reads the pickles of earlier releases.
     def __setstate__(self, state):
         _td_base._FILES_OPENED = True
+        if "_backend" not in state:
+            # TensorDict 0.13 and earlier had only the h5 backend (#4440)
+            state["backend"] = "h5"
+            state["_backend"] = _H5Backend(locking=self.LOCKING)
         backend = state["_backend"]
         try:
             state["file"] = backend.setstate(state)
