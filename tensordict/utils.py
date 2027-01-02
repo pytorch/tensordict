@@ -5436,6 +5436,9 @@ class LinkedList(list):
     :class:`~tensordict.NonTensorStack`, and so does
     :meth:`~tensordict.TensorDictBase.tolist` with ``as_linked_list=True``.
     Setting an item (``values[0] = "z"``) writes the value to the tensordict.
+    ``sort`` and ``reverse`` reorder the list only and keep it linked, so a
+    later item assignment goes to the row at that position in the tensordict.
+    ``sorted(values)`` gives a list of its own.
     The methods that change the length of the list (``append``, ``extend``,
     ``insert``, ``pop``, ``remove``, ``clear`` and ``del``) change the list
     only, and unlink it from the tensordict: later item assignments no longer
@@ -5475,7 +5478,15 @@ class LinkedList(list):
         is_slice = isinstance(key, slice)
         old = list(self) if is_slice else list.__getitem__(self, key)
         super().__setitem__(key, value)
+        if value is self and is_slice and len(self) == len(old):
+            # the line above has reordered it
+            value = old
         try:
+            if isinstance(value, list):
+                # only a NonTensorStack has it
+                stack_rows = getattr(td, "_stack_rows", None)
+                if stack_rows is not None:
+                    value = stack_rows(key, value)
             td[key] = value
         except Exception:
             super().__setitem__(slice(None) if is_slice else key, old)

@@ -9480,7 +9480,9 @@ class NonTensorStack(LazyStackedTensorDict):
         )
 
     @classmethod
-    def _from_list(cls, datalist: List, device: torch.device, ndim: int | None = None):
+    def _from_list(
+        cls, datalist: List, device: torch.device | None, ndim: int | None = None
+    ):
         if (
             all(isinstance(item, list) for item in datalist)
             and all(len(item) == len(datalist[0]) for item in datalist)
@@ -9779,6 +9781,19 @@ class NonTensorStack(LazyStackedTensorDict):
         finally:
             _BREAK_ON_MEMMAP.value = True
 
+    def _stack_rows(self, index: IndexType, rows: list) -> NonTensorStack | list:
+        """``rows``, as a stack of their items if they are lists nested as the shape of ``self[index]``."""
+        shape = tuple(self.batch_size)
+        if type(index) is int:
+            shape = shape[1:]
+        elif type(index) is slice:
+            shape = (len(range(shape[0])[index]), *shape[1:])
+        else:
+            return rows
+        if len(shape) > 1 and 0 not in shape and _fits_shape(rows, shape):
+            return NonTensorStack._from_list(rows, device=None, ndim=len(shape))
+        return rows
+
     def _setitem_member(self, member: int, member_index: IndexType, piece) -> None:
         td = self.tensordicts[member]
         if isinstance(td, NonTensorData):
@@ -9907,6 +9922,19 @@ class NonTensorStack(LazyStackedTensorDict):
 
 
 _register_tensor_class(NonTensorStack)
+
+
+def _fits_shape(rows, shape: Sequence[int]) -> bool:
+    """Whether ``rows`` are lists nested as ``shape``. Their items can be lists too, but not stacks."""
+    if not shape:
+        return not isinstance(rows, NonTensorStack)
+    return (
+        isinstance(rows, list)
+        and len(rows) == shape[0]
+        # names[0] = names puts the list into itself
+        and all(row is not rows and _fits_shape(row, shape[1:]) for row in rows)
+    )
+
 
 # The fast paths of NonTensorStack. They apply to a flat stack: a 1-D stack of
 # NonTensorData elements with an empty batch size, which is what a list of
