@@ -3459,9 +3459,13 @@ class PersistentTensorDict(
         new = _unravel_key_to_tuple(new_key)
         old_path = self._process_key(old)
         new_path = self._process_key(new, new=True)
-        keys = old + new
-        if "/" in "".join(keys) or "" in keys or "." in keys:
-            self._check_rename_paths(old, new, old_path, new_path)
+        # with "/" in a key part, or an empty part, one path can be the other, or
+        # lie in it, although the keys do not show it
+        parts = new_parts = []
+        overlap = False
+        if "" in old + new or "/" in "".join(old + new):
+            parts, new_parts = self._path_parts(old_path), self._path_parts(new_path)
+            overlap = all(a == b for a, b in zip(parts, new_parts))
         if (
             old
             and new
@@ -3481,6 +3485,18 @@ class PersistentTensorDict(
             and self._backend.contains(self.file, new_path)
             and self._backend.contains(self.file, old_path)
         ):
+            if (
+                overlap
+                # zarr cannot write an array at a path that ends in "/"
+                or (
+                    self.backend == "zarr"
+                    and new_path.endswith("/")
+                    and self._backend.is_array(self._get_array(old))
+                )
+            ) and not self._storage_is_read_only():
+                # #4331: the delete below would take the entry with it, or the
+                # move after it would raise
+                raise KeyError(f"key {new_path} already present in TensorDict.")
             # the backends refuse to move onto an existing node (rename_key_
             # has checked safe): overwrite it, as TensorDict does
             self._backend.delete(self.file, new_path)
@@ -3493,7 +3509,7 @@ class PersistentTensorDict(
         ):
             # the entry replaces the key that holds it, as in TensorDict: move
             # it out of that key before the key is deleted
-            moved_path = new_path + "_"
+            moved_path = new_path.rstrip("/") + "_"
             while self._backend.contains(self.file, moved_path):
                 moved_path += "_"
             self._backend.move(self.file, old_path, moved_path)
@@ -3503,12 +3519,23 @@ class PersistentTensorDict(
         if old and len(new) > len(old) and new[: len(old)] == old:
             # the backends cannot move a node inside itself: move it aside
             # first, as TensorDict pops the entry before it sets it
-            moved_path = old_path + "_"
+            moved_path = old_path.rstrip("/") + "_"
             while self._backend.contains(self.file, moved_path):
                 moved_path += "_"
             self._backend.move(self.file, old_path, moved_path)
             self._forget_nested(old)
             old_path = moved_path
+        elif (
+            overlap
+            and 0 < len(parts) < len(new_parts)
+            and self._backend.contains(self.file, old_path)
+            and not self._backend.is_array(self._get_array(old))
+            and not self._storage_is_read_only()
+        ):
+            # h5 would lose the group, and the copy of zarr never ends
+            raise KeyError(
+                f"Cannot move the key {old_path} into itself, to {new_path}."
+            )
         self._backend.move(self.file, old_path, new_path)
         if old:
             self._forget_nested(old)
@@ -3518,52 +3545,6 @@ class PersistentTensorDict(
         if self.backend == "h5" and not path.startswith("/"):
             path = f"{self.file.name}/{path}"
         return [part for part in path.split("/") if part not in ("", ".")]
-
-    def _check_rename_paths(self, old, new, old_path, new_path) -> None:
-        """Raises if the move would lose an entry, as the keys do not show how their paths overlap (#4327, #4331)."""
-        h5 = self.backend == "h5"
-        if (
-            # without a delete, the move leaves the entry as it is
-            (old_path == new_path and not (all(old) and all(new)))
-            or old == new
-            # zarr refuses the path
-            or (not h5 and "." in old_path.split("/"))
-            or not self._backend.contains(self.file, old_path)
-            or self._storage_is_read_only()
-        ):
-            return
-        array = self._backend.is_array(self._get_array(old, None))
-        exists = self._backend.contains(self.file, new_path)
-        group = self._path_parts("")
-        parts, new_parts = self._path_parts(old_path), self._path_parts(new_path)
-        name = new_path.rpartition("/")[2]
-        # zarr cannot write an array at a path that ends in "/"
-        no_name = not h5 and array and not name
-        if old[: len(new)] == new:
-            # the move goes through f"{new_path}_", beside the key it replaces
-            loses = name in ("", ".") or (h5 and parts == new_parts)
-        elif new[: len(old)] == old:
-            # the move goes through f"{old_path}_"
-            loses = old_path.endswith("/") or name == "." or no_name
-        elif parts[: len(new_parts)] != new_parts[: len(parts)]:
-            # h5 cannot move "."
-            loses = exists and (no_name or old_path.rpartition("/")[2] == ".")
-        elif len(new_parts) > len(parts):
-            # into itself: h5 and zarr refuse it for an array, and h5 moves a soft link
-            link = h5 and parts and self.file.get("/" + "/".join(parts), getlink=True)
-            loses = not array and not hasattr(link, "path")
-        else:
-            # the entry goes with the deleted one, unless this group holds it open
-            loses = exists and (
-                old_path.startswith("/")
-                or not len(new_parts) <= len(group) < len(parts)
-            )
-        if loses:
-            raise KeyError(
-                f"key {new_path} already present in TensorDict."
-                if exists
-                else f"Cannot move the key {old_path} into itself, to {new_path}."
-            )
 
     def _forget_nested(self, key: tuple) -> None:
         """Drops the cached nested tensordicts at or under ``key``, whose node has moved or gone.

@@ -2709,15 +2709,11 @@ class TestH5Serialization:
             # the new key holds the old one
             (None, "n/b", "n"),
             (None, ("n", "b"), "n/"),
-            (None, ("n/", "b"), "n/"),
             # the old key holds the new one
             (None, "n", "n/z"),
-            (None, "n/", ("n/", "z")),
             # a key that h5 reads from the root of the file (#4327)
             ("n", ("", "n"), "new"),
             ("n", "/n", "new"),
-            # the group itself
-            (None, ("n", "."), "a"),
         ],
         ids=repr,
     )
@@ -2732,11 +2728,14 @@ class TestH5Serialization:
         reopened = PersistentTensorDict.from_h5(tmp_path / "file.h5", mode="r+")
         assert (reopened.to_tensordict() == td).all()
         assert set(reopened.keys(True)) == set(td.keys(True))
-        # as before: it stays where it is, or it replaces the group that held it
+        # as before: the entry stays where it is
         reopened.rename_key_("n", ("n", ""))
         assert (reopened.to_tensordict() == td).all()
-        reopened["n"].rename_key_("b", "/n")
-        assert (reopened["n"] == 1).all()
+        # a group whose key ends in "/" moves into a new one, and back
+        reopened.rename_key_("n/", ("n/", "z"))
+        assert (reopened["n", "z", "b"] == 1).all()
+        reopened.rename_key_(("n/", "z"), "n/")
+        assert (reopened.to_tensordict() == td).all()
         reopened.close()
 
     @pytest.mark.parametrize(

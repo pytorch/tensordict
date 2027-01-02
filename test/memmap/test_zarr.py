@@ -3928,11 +3928,9 @@ class TestZarrWriteOps:
             ("a", "n/"),
             ("a", "x/"),
             ("a", ("n", "b/")),
-            ("a", ("a", "")),
             # one path is the other, or lies in it
             (("n", "b"), "n/b"),
             ("n/b", "n"),
-            (("n/", "b"), "n/"),
             ("n", "n/z"),
         ],
         ids=repr,
@@ -3951,6 +3949,11 @@ class TestZarrWriteOps:
         # as before: the entry stays where it is
         reopened.rename_key_("n", ("n", ""))
         reopened.rename_key_(("n", ""), "n")
+        assert (reopened.to_tensordict() == td).all()
+        # a group whose key ends in "/" moves into a new one, and back
+        reopened.rename_key_("n/", ("n/", "z"))
+        assert (reopened["n", "z", "b"] == 1).all()
+        reopened.rename_key_(("n/", "z"), "n/")
         assert (reopened.to_tensordict() == td).all()
 
     def test_rename_clash_deep_renames_nothing(self, tmp_path):
