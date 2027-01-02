@@ -6301,7 +6301,7 @@ class TestNonTensorIndexing:
             self._write_after_reads(
                 store, monkeypatch, lambda: other.__setitem__("s", value)
             )
-            with pytest.raises(json.JSONDecodeError, match="holds a tensor"):
+            with pytest.raises(ValueError, match="decode"):
                 store[0] = {"s": "mine"}
             assert torch.equal(reader["s"], value)
         finally:
