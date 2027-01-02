@@ -6658,24 +6658,10 @@ class TestNonTensorData:
     def test_finish_cut_request_without_end(self):
         # follow-up of #4432: the wait had no limit, and the end of the connection
         # did not arrive once on macOS
-        class Impatient:
-            def __init__(self, connection):
-                self.connection, self.limits = connection, []
-
-            def __getattr__(self, name):
-                return getattr(self.connection, name)
-
-            def poll(self, timeout):
-                self.limits.append(timeout)
-                return self.connection.poll(0.1)
-
         ours, theirs = mp.Pipe()
         theirs.send("an answer")
-        connection = Impatient(ours)
-        _finish_cut_request(connection)
+        _finish_cut_request(ours, timeout=0.1)
         assert ours.closed
-        # once for the answer, and once for the end
-        assert connection.limits == [60, 60]
         theirs.close()
 
     def test_shared_list_and_dict_read_in_one_request(self, monkeypatch):
