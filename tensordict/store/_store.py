@@ -1045,13 +1045,15 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
                 total_bytes = numel * elem_size
                 if total_bytes > 0:
                     pipe.eval(_LUA_ALLOCATE, 1, self._data_key(kp), total_bytes - 1)
-                elif self._batch_size and full_shape == [
-                    *self._batch_size,
-                    *value.shape[len(_getitem_result_shape(self._batch_size, idx)) :],
-                ]:
-                    # reads find the entry by this key; nx: never over data. Not
-                    # if full_shape is wrong: an N-D index, or a value that does
-                    # not fit the batch size.
+                elif (
+                    self._batch_size
+                    and (
+                        type(idx) is int or type(idx) is slice and idx.step in (None, 1)
+                    )
+                    and full_shape[: len(self._batch_size)] == [*self._batch_size]
+                ):
+                    # reads find the entry by this key; nx: never over data. Only
+                    # for the indices whose full_shape is right.
                     pipe.set(self._data_key(kp), b"", nx=True)
                 meta = {
                     "shape": json.dumps(full_shape),

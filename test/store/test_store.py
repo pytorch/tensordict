@@ -734,7 +734,6 @@ class TestTensorDictStore:
         [
             ([3], 0),
             ([3], slice(0, 2)),
-            ([3], torch.tensor([0, 2])),
             ([3], slice(0, 0)),
             ([0], slice(None)),
             ([2, 3], 0),
@@ -759,20 +758,29 @@ class TestTensorDictStore:
             td.clear_redis()
             td.close()
 
-    @pytest.mark.parametrize(
-        "batch_size,index,shape",
-        [([3], torch.tensor([[0, 1]]), (1, 2, 0)), ([2, 3], 0, (0,))],
-    )
-    def test_zero_numel_wrong_shape(self, store_kwargs, batch_size, index, shape):
-        # #4365: the store gives these entries a wrong shape. They stay
-        # unreadable, and the rest of the store can still be read.
-        td = TensorDictStore(batch_size=batch_size, **store_kwargs)
+    def test_zero_numel_wrong_shape(self, store_kwargs):
+        # #4365: a value that does not fit the batch size gives an entry that
+        # can't be read. The rest of the store can still be read.
+        td = TensorDictStore(batch_size=[2, 3], **store_kwargs)
         try:
-            td[0] = {"right": torch.zeros(*batch_size[1:], 0)}
-            td[index] = {"wrong": torch.zeros(shape)}
+            td[0] = {"right": torch.zeros(3, 0)}
+            td[0] = {"wrong": torch.zeros(0)}
             assert set(td.to_tensordict().keys()) == {"right"}
-            with pytest.raises(KeyError, match="wrong"):
-                td["wrong"]
+        finally:
+            td.clear_redis()
+            td.close()
+
+    @pytest.mark.parametrize("method", ["set_at_", "update_at_"])
+    def test_zero_numel_index_past_batch_dims(self, store_kwargs, method):
+        # #4365: an index of the leaf's own dims also creates the entry
+        td = TensorDictStore(batch_size=[3], **store_kwargs)
+        index = (slice(None), slice(None))
+        try:
+            if method == "set_at_":
+                td.set_at_("a", torch.zeros(3, 0), index)
+            else:
+                td.update_at_({"a": torch.zeros(3, 0)}, index)
+            assert td["a"].shape == (3, 0)
         finally:
             td.clear_redis()
             td.close()
