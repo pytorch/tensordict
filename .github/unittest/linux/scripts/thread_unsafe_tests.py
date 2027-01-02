@@ -86,6 +86,7 @@ THREAD_UNSAFE_TESTS = (
         "sets a signal handler, which works in the main thread only, or the default timeout of all sockets",
         (
             "test/tensordict/test_nontensor.py::TestNonTensorData::test_shared_list_after_interrupted_slow_write",
+            "test/tensordict/test_nontensor.py::TestNonTensorData::test_shared_list_after_interrupted_wait",
         ),
     ),
     (
