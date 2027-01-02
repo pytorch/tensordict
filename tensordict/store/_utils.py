@@ -22,6 +22,7 @@ __all__ = [
     "_LUA_ALLOCATE",
     "_LUA_GETRANGES",
     "_LUA_SETRANGES",
+    "_LUA_SET_JSON_ARRAYS",
     "_bytes_to_tensor",
     "_compute_byte_ranges",
     "_compute_covering_range",
@@ -73,6 +74,30 @@ _LUA_ALLOCATE = """\
 if redis.call('GETRANGE', KEYS[1], ARGV[1], ARGV[1]) == '' then
     return redis.pcall('SETRANGE', KEYS[1], ARGV[1], '\\0')
 end
+"""
+
+# SET_JSON_ARRAYS: KEYS = [registry, data1, metadata1, data2, metadata2, ...],
+# ARGV = [old data1, old kind1, new data1, key path1, old data2, ...]
+# Writes the arrays and returns 1. If another client changed one of the entries
+# since it was read, writes nothing and returns 0 (#4361).
+# Only the first write can fail: pcall returns its error as it is.
+_LUA_SET_JSON_ARRAYS = """\
+for i = 2, #KEYS, 2 do
+    local meta = redis.call('HMGET', KEYS[i + 1], 'is_non_tensor', 'encoding')
+    if (meta[1] or '') .. (meta[2] or '') ~= ARGV[2 * i - 2]
+        or (redis.call('GET', KEYS[i]) or '') ~= ARGV[2 * i - 3] then
+        return 0
+    end
+end
+for i = 2, #KEYS, 2 do
+    local reply = redis.pcall('SET', KEYS[i], ARGV[2 * i - 1])
+    if reply.err then
+        return reply
+    end
+    redis.call('HSET', KEYS[i + 1], 'is_non_tensor', '1', 'encoding', 'json_array')
+    redis.call('SADD', KEYS[1], ARGV[2 * i])
+end
+return 1
 """
 
 
