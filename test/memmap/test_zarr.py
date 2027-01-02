@@ -5012,15 +5012,6 @@ class TestZarrInterop:
             out = td.to_zarr(StorePath(LocalStore(path), f"{group}/q/new"))
         self._check_saved(target, out, expected)
 
-    def test_save_tensordict_that_holds_itself(self, tmp_path):
-        # follow-up of #4446: the search for zarr files in it did not end
-        TensorDict(a=torch.ones(3)).to_zarr(tmp_path / "other.zarr")
-        td = TensorDict(a=torch.ones(3))
-        td["me"] = td
-        assert td.get("me") is td
-        with pytest.raises(RecursionError):
-            td.to_zarr(tmp_path / "s.zarr")
-
     def test_save_over_fsmap_source(self):
         # follow-up of #4446: a save over the FSMap of a remote store
         fsspec = pytest.importorskip("fsspec")

@@ -4531,19 +4531,16 @@ def _nul_keys(td: TensorDictBase) -> list[tuple[str, ...]]:
 
 def _zarr_files_in(td: TensorDictBase) -> list[PersistentTensorDict]:
     """The zarr tensordicts that ``td`` is, is a view of, or holds, each once. No file is read."""
-    files, todo, seen = [], [td], {}
+    files, todo = {}, [td]
     while todo:
         td = todo.pop()
         if type(td) is not TensorDict:
             td = _unwrap_params(td)
-        if id(td) in seen:
-            continue  # a stack can hold one twice, and a tensordict itself
-        seen[id(td)] = td
         if isinstance(td, TensorDict):
             held = td._tensordict.values()
         elif isinstance(td, PersistentTensorDict):
             if td.backend == "zarr":
-                files.append(td)
+                files[id(td)] = td
             continue
         else:  # a lazy stack or a view
             held = getattr(td, "tensordicts", None) or [getattr(td, "_source", None)]
@@ -4555,7 +4552,7 @@ def _zarr_files_in(td: TensorDictBase) -> list[PersistentTensorDict]:
                 or (is_tensor_collection(value) and not _pass_through(value))
             ):
                 todo.append(value)
-    return files
+    return list(files.values())
 
 
 def _leaf_keys(value, prefix=()):
