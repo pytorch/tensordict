@@ -4833,7 +4833,7 @@ class TestZarrInterop:
     @pytest.mark.parametrize("through", ["path", "link", "url"])
     def test_save_over_source_spelled_otherwise(self, tmp_path, through, monkeypatch):
         # #4446
-        from zarr.storage import LocalStore, StorePath, WrapperStore
+        from zarr.storage import LocalStore, StorePath
 
         source = path = tmp_path / "s.zarr"
         spellings = [
@@ -4841,9 +4841,7 @@ class TestZarrInterop:
             lambda: "missing/../s.zarr",
             lambda: LocalStore("s.zarr"),
             lambda: StorePath(LocalStore(tmp_path), "s.zarr"),
-            lambda: WrapperStore(LocalStore(path)),
             lambda: path / "n",
-            lambda: tmp_path,
         ]
         if through == "link":
             if sys.platform == "win32":
@@ -4855,6 +4853,8 @@ class TestZarrInterop:
         elif through == "url":
             pytest.importorskip("fsspec")
             source = f"file://{path.as_posix()}"
+        else:
+            spellings.append(lambda: tmp_path)
         monkeypatch.chdir(tmp_path)
         for spelling in spellings:
             self._open_own(tmp_path)

@@ -568,10 +568,9 @@ def _zarr_place(store) -> tuple[str, ...]:
     if isinstance(store, dict):
         return Path(str(id(store)), path).parts
     # a zip file, and a store that fsspec opens, have a path
-    root = (
-        store.root if isinstance(store, LocalStore) else getattr(store, "path", store)
-    )
-    return Path(os.path.realpath(Path(str(root).rpartition("://")[2], path))).parts
+    name = "root" if isinstance(store, LocalStore) else "path"
+    root = str(getattr(store, name, store)).rpartition("://")[2]
+    return Path(os.path.realpath(Path(root, path))).parts
 
 
 def _cached_nested(nested):
@@ -1495,18 +1494,14 @@ class _ZarrBackend(_PersistentBackend):
         )
 
     def empties_source(self, td, filename) -> bool:
-        import zarr
+        from zarr.core.sync import sync
 
         target, source = _zarr_place(filename), _zarr_place(td.file.store_path)
         if target[: len(source)] != source[: len(target)]:
             return False
         if len(target) > len(source):
             return "/".join(target[len(source) :]) in td.file
-        try:
-            zarr.open_group(td.file.store_path, mode="r", use_consolidated=False)
-        except FileNotFoundError:
-            return False  # it was deleted before
-        return True
+        return not sync(td.file.store_path.is_empty())  # deleted before
 
     def finalize(self, file) -> None:
         """Consolidates the store metadata once a bulk write is complete."""
