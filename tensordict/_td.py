@@ -553,7 +553,12 @@ class TensorDict(TensorDictBase):
             _tensordict = self._tensordict
             # Read on first use: exact tensors that match need no validation.
             _validate_value = None
-            _tensordict.update(source)
+            if isinstance(source, TensorDictBase):
+                # TensorDict.__getitem__ turns a NonTensorStack into a list.
+                # An empty list then becomes a float tensor, so copy via items().
+                _tensordict.update(source.items())
+            else:
+                _tensordict.update(source)
             # Exact tensors need neither conversion nor collection dispatch.
             # Keep subclasses (including TensorDict subclasses with custom
             # validation), nested tensors and device moves on the general path.

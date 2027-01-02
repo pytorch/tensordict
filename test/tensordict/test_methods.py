@@ -8959,6 +8959,18 @@ def test_leaves_no_reference_cycle(call):
         gc.enable()
 
 
+def test_tensordict_copy_keeps_empty_nontensor_stack():
+    td = TensorDict(
+        x=torch.tensor([1.0, 2.0]),
+        name=NonTensorStack("a", "b"),
+        batch_size=[2],
+    )
+    rows = td[td["x"] > 9.0]
+    copy = TensorDict(rows, batch_size=rows.batch_size)
+    assert isinstance(copy.get("name"), NonTensorStack)
+    assert list(copy.get("name")) == []
+
+
 if __name__ == "__main__":
     args, unknown = argparse.ArgumentParser().parse_known_args()
     pytest.main([__file__, "--capture", "no", "--exitfirst"] + unknown)
