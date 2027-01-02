@@ -586,12 +586,17 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
         key_path: str,
         value: Any,
         idx: int | slice | torch.Tensor | list | range,
+        must_exist: bool = False,
     ):
         """Read-modify-write a single element of a batched non-tensor key.
 
         On the first per-element write the storage format is promoted from a
         single-blob (``json`` / ``pickle``) to a ``json_array`` of length
         ``batch_size[0]``, enabling future per-element reads and writes.
+
+        With ``must_exist=True``, raises for a missing key, and for a single
+        blob that may hold one item per row, which the promotion would copy
+        into every row.
         """
         pipe = self._client.pipeline()
         pipe.get(self._data_key(key_path))
@@ -607,7 +612,14 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
         elif data is not None:
             # Promote single-blob → json_array by broadcasting
             blob_val = self._deserialize_non_tensor(data, meta)
+            if must_exist and isinstance(blob_val, list) and len(blob_val) == batch_dim:
+                raise TypeError(
+                    f"the store holds key {key_path!r} as one list, which may be one "
+                    "item per row: write it again as a NonTensorStack first"
+                )
             array = [blob_val] * batch_dim
+        elif must_exist:
+            raise KeyError(f"{type(self).__name__} has no entry {key_path!r}")
         else:
             # Key doesn't exist yet — create one filled with None
             array = [None] * batch_dim
@@ -1568,27 +1580,26 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
             TensorDictStore._new_nested(parent=self, key_prefix=key_path)[idx] = value
             return self
         if not isinstance(value, torch.Tensor) and not self._is_tensor_entry(key_path):
-            if (
+            unwrap = (
                 is_non_tensor(value)
-                and self._batch_size
+                # with more batch dims, entries are not stored per row (#3834)
+                and len(self._batch_size) == 1
                 and _non_tensor_write_positions(idx, self._batch_size[0]) != []
                 # the read of a shared value can wait for its lock for ever
                 and not value.is_shared()
-            ):
-                if not self._run_sync(self._aget_metadata(key_path)):
-                    raise KeyError(
-                        f"{type(self).__name__} has no non-tensor entry {key!r}"
-                    )
+            )
+            if unwrap:
                 # one value per selected row, as on a TensorDict: raises if the
-                # value does not fit
+                # value does not fit. The rows of an N-D index are flattened.
                 rows = _getitem_batch_size(self._batch_size, idx)
                 value = value.expand(rows)
-                if len(rows) > len(self._batch_size):
-                    # an N-D index, whose positions are flattened
-                    value = value.flatten(0, len(rows) - len(self._batch_size))
+                if len(rows) > 1:
+                    value = value.flatten(0, len(rows) - 1)
                 value = value.tolist()
             # Non-tensor indexed write: RMW on the JSON array
-            self._run_sync(self._aset_non_tensor_at(key_path, value, idx))
+            self._run_sync(
+                self._aset_non_tensor_at(key_path, value, idx, must_exist=unwrap)
+            )
             return self
         items = {key_path: (value, idx)}
         self._run_sync(self._abatch_set_at(items))

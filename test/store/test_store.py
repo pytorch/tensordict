@@ -6517,20 +6517,30 @@ class TestNonTensorIndexing:
             store.clear_redis()
             store.close()
 
-    def test_non_tensor_wrapped_write_two_batch_dims(self, store_kwargs):
-        # #4364: a row along the first batch dim holds one value per element
+    def test_non_tensor_wrapped_write_one_list(self, store_kwargs):
+        # #4364: a list that the store keeps as one value may hold one item per
+        # row. A write at an index would copy all of it into the other rows.
         rows = [["a", "b"], ["c", "d"], ["e", "f"]]
         td = TensorDict(s=NonTensorStack.from_list(rows), batch_size=[3, 2])
         store = TensorDictStore.from_tensordict(td, **store_kwargs)
+        flat = TensorDictStore(batch_size=[3], **store_kwargs)
         try:
-            # the store keeps a whole stack of stacks as one value: write it by row
-            store.set_at_("s", td.get("s"), slice(None))
-            store.update_at_(td[1], 0)
-            store.set_at_("s", NonTensorData("z"), torch.tensor([[1, 2]]))
-            assert store["s"].tolist() == [["c", "d"], ["z", "z"], ["z", "z"]]
+            with pytest.raises(TypeError):
+                store.update_at_(td[1], 0)
+            assert store["s"] == rows
+            # earlier versions stored a whole NonTensorStack as one blob
+            flat._run_sync(flat._aset_non_tensor("s", ["x", "y", "z"]))
+            with pytest.raises(TypeError, match="may be one item per row"):
+                flat.set_at_("s", NonTensorData("w"), 0)
+            assert flat["s"] == ["x", "y", "z"]
+            # a list of another length is the value of every row
+            flat["s"] = NonTensorData(["x", "y"], batch_size=[3])
+            flat.set_at_("s", NonTensorData("w"), 0)
+            assert flat["s"].tolist() == ["w", ["x", "y"], ["x", "y"]]
         finally:
-            store.clear_redis()
-            store.close()
+            for td in (store, flat):
+                td.clear_redis()
+                td.close()
 
     @pytest.mark.parametrize(
         "index", [torch.zeros(3, dtype=torch.bool), slice(0, 0), [], range(0)]
