@@ -2045,6 +2045,8 @@ class _ZarrBackend(_PersistentBackend):
         node = file[old_key]
         # the copy of an array raises if the node right above it is an array
         above = self.is_array(node) and new_key.rpartition("/")[0]
+        if "\\" in new_key and not (above and self.is_array(file.get(above))):
+            above = ""  # zarr reads a backslash as "/": check each part
         self._check_parents(file, above or new_key, old_key)
         self._copy_node(file, new_key, node)
         self.delete(file, old_key)

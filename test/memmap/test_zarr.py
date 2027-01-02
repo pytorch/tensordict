@@ -3986,6 +3986,7 @@ class TestZarrWriteOps:
             # zarr reads a backslash as "/"
             ("n", "x\\y"),
             ("a", "x\\y"),
+            ("a", ("n2", "x\\y")),
             ("a\\", ("a\\", "y")),
         ],
         ids=repr,
