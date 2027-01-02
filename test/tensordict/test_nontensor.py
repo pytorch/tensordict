@@ -586,6 +586,59 @@ class TestNonTensorData:
         assert (lhs == rhs).all()
         assert not (lhs != rhs).any()
 
+    @pytest.mark.parametrize("batch_size", [(0,), (0, 3), (2, 0), (2, 0, 3)])
+    @pytest.mark.parametrize("op", ["eq", "ne", "lt", "le", "gt", "ge"])
+    def test_comparison_stack_no_rows(self, op, batch_size):
+        # #4464: raised "items cannot be empty". Without rows, the result has
+        # the types that it has with rows
+        op = getattr(operator, op)
+        rows = torch.zeros([size or 2 for size in batch_size])
+        names = np.full(rows.shape, "a", dtype=object).tolist()
+        td = TensorDict(
+            x=rows,
+            name=NonTensorStack.from_list(names),
+            batch_size=rows.shape,
+            device="cpu",
+        )
+        none = tuple(slice(size) for size in batch_size)
+        empty = td[none].lock_()
+        assert empty.batch_size == batch_size
+        for other in (None, 1, torch.ones(())):
+            result = op(empty, empty if other is None else other)
+            expected = op(td, td if other is None else other)[none]
+            entry, expected_entry = result.get("name"), expected.get("name")
+            assert is_non_tensor(entry) == is_non_tensor(expected_entry)
+            assert isinstance(entry, torch.Tensor) == isinstance(
+                expected_entry, torch.Tensor
+            )
+            if isinstance(entry, torch.Tensor):
+                assert entry.dtype == torch.bool
+            assert entry.shape == result.batch_size == batch_size
+            assert entry.device == result.device == torch.device("cpu")
+            assert result["x"].shape == batch_size
+            assert not result.is_locked
+            assert result.all()
+            # the result can be compared too
+            assert (result == result).all()
+        # a stack alone against a number gives a tensordict without keys
+        assert op(empty.get("name"), 1).device == torch.device("cpu")
+
+    def test_comparison_stack_no_rows_operands(self):
+        # #4464: an operand that broadcasts, and the errors that rows give
+        one, empty = NonTensorStack("a"), NonTensorStack()
+        for lhs, rhs in ((one, empty), (empty, one)):
+            assert (lhs == rhs).shape == (0,)
+            assert (lhs != rhs).dtype == torch.bool
+        two = NonTensorStack(NonTensorStack(), NonTensorStack())
+        assert (empty == two).tolist() == (two == empty).tolist() == [[], []]
+        td = TensorDict(s=empty, batch_size=[0])
+        other = TensorDict(s=TensorDict(batch_size=[0]), batch_size=[0])
+        assert (td == other).get("s").is_empty()
+        other["s", "a"] = torch.zeros(0)
+        for op in (operator.eq, operator.lt):
+            with pytest.raises(KeyError, match="mismatch"):
+                op(td, other)
+
     @pytest.mark.parametrize("dest", ["data", "stack"])
     def test_gather_non_tensor_data_out(self, dest):
         td = TensorDict(x=torch.zeros(2, 3), batch_size=[2, 3])
@@ -841,6 +894,64 @@ class TestNonTensorData:
         assert isinstance(result, NonTensorStack)
         assert result.batch_size == (2, 0)
         assert result.tolist() == [[], []]
+
+    @pytest.mark.parametrize(
+        "batch_size,shape",
+        [
+            ((0,), (0,)),
+            ((0,), (2, 0)),
+            ((0, 3), (2, -1, -1)),
+            ((2, 0), (3, 2, 0)),
+            ((1,), (0,)),
+            ((1,), (2, 0)),
+            ((1, 3), (0, 3)),
+            ((3, 1), (2, 3, 0)),
+        ],
+    )
+    def test_expand_stack_to_no_rows(self, batch_size, shape):
+        # #4464: raised "list_of_tensordicts cannot be empty" if the stack has
+        # no rows, or if its only row is dropped
+        rows = torch.zeros([size or 2 for size in batch_size])
+        names = np.full(rows.shape, "a", dtype=object).tolist()
+        td = TensorDict(
+            x=rows,
+            name=NonTensorStack.from_list(names),
+            batch_size=rows.shape,
+            names=["d0", "d1"][: rows.ndim],
+            device="cpu",
+        )[tuple(slice(size) for size in batch_size)]
+        assert td.batch_size == batch_size
+        expected = td.exclude("name").expand(shape)
+        result = td.expand(shape)
+        assert result.batch_size == expected.batch_size
+        assert result.names == expected.names
+        entry = result.get("name")
+        assert isinstance(entry, NonTensorStack)
+        assert entry.batch_size == expected.batch_size
+        assert entry.tolist() == expected["x"].tolist()
+        assert entry.device == torch.device("cpu")
+        assert td.lock_().expand(shape).get("name").is_locked
+
+    def test_expand_stack_no_rows_names(self):
+        # #4464: the names stay, as those of a tensordict do
+        stack = NonTensorStack(stack_dim=0, batch_size=[2], names=["n"])
+        assert stack.expand(3, 0, 2).names == [None, None, "n"]
+        # -1 has no meaning for a new dim, as in torch
+        for bad in (NonTensorStack("a"), NonTensorStack()):
+            with pytest.raises(RuntimeError):
+                bad.expand(-1, 0)
+
+    def test_stack_no_rows_vmap_raises(self):
+        # #4464: torch.vmap over the rows hides the stack dim. These calls keep
+        # their error there, as their results would have a wrong batch size
+        rows = NonTensorStack(NonTensorStack("a", "b"), NonTensorStack("c", "d"))
+        for stack, fn in (
+            (rows[0], lambda u: u.expand(0)),
+            (rows[:0, :0], lambda u: u < 1),
+            (rows[:0, :0], lambda u: u < u),
+        ):
+            with pytest.raises(RuntimeError, match="cannot be empty"):
+                torch.vmap(fn)(stack)
 
     def test_expand_rejected_shape_raises(self):
         # The shapes that torch.Tensor.expand rejects raise a RuntimeError, as

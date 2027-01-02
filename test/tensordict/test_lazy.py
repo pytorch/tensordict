@@ -10234,6 +10234,33 @@ class TestLazyStackedTensorDict:
         result = td.expand(size=(4, *td.batch_size))
         assert result.batch_size == (4, *td.batch_size)
 
+    @pytest.mark.parametrize("stack_dim", [0, 1])
+    def test_expand_single_member_to_none(self, stack_dim):
+        # #4464: raised "list_of_tensordicts cannot be empty"
+        td = self._shape_stack(stack_dim, n=1, stack_dim_name="s")
+        shape = list(td.batch_size)
+        shape[stack_dim] = 0
+        for leading in ((), (4,)):
+            result = td.expand(*leading, *shape)
+            expected = td.to_tensordict().expand(*leading, *shape)
+            assert type(result) is TensorDict
+            assert result.batch_size == expected.batch_size
+            assert result.names[len(leading) + stack_dim] == "s"
+            assert set(result.keys(True)) == set(expected.keys(True))
+            for key in expected.keys(True, True):
+                assert result[key].shape == expected[key].shape
+                assert result[key].dtype == expected[key].dtype
+        # -1 has no meaning for a new dim, as in torch
+        with pytest.raises(RuntimeError):
+            td.expand(-1, *shape)
+        # so a comparison with a tensordict without rows returns
+        assert (td == td.to_tensordict().expand(shape)).batch_size == tuple(shape)
+        # a stack that never had a member has no keys to return yet
+        new = LazyStackedTensorDict(stack_dim=0, batch_size=[2])
+        for fn in (lambda: new.expand(3, 0, 2), lambda: new == new, lambda: new == 1):
+            with pytest.raises(RuntimeError, match="cannot be empty"):
+                fn()
+
     def test_expand_inplace_raises(self):
         # LazyStackedTensorDict.expand had an undocumented inplace=True that
         # changed the members but not the batch size of the stack: it raises
